@@ -1,0 +1,23 @@
+{
+	"folders": [
+		{
+			"path": "."
+		},
+		{
+			"path": "../jai-modules"
+		},
+		{
+			"path": "../jai"
+		},
+	],
+	"settings": {
+		"files.associations": {
+			"*.log": "plaintext",
+			"*.mdesk": "plaintext",
+			"*.tsx": "xml",
+			"*.keymap": "toml",
+			"xstring": "c",
+			"xutility": "c"
+		}
+	}
+}

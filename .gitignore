@@ -1,0 +1,11 @@
+.build
+*.exe
+*.pdb
+*.rdi
+*.raddbg
+*.codex
+.DS_Store
+*.dSYM
+*.macbin
+
+bin/log.txt
