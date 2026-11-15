@@ -48,22 +48,27 @@ queue:                 VkQueue;
 MAX_PRESENT_MODE_COUNT :: 6; // At the moment in spec
 MAX_SWAPCHAIN_IMAGES   :: 3;
 swapchain: VkSwapchainKHR;
-swapchainImageCount: u32;
-swapchainImages: [MAX_SWAPCHAIN_IMAGES] VkImage;
-swapchainExtent: VkExtent2D;
-surfaceFormat: VkSurfaceFormatKHR;
+swapchain_image_count: u32;
+swapchain_images: [MAX_SWAPCHAIN_IMAGES] VkImage;
+swapchain_extent: VkExtent2D;
+surface_format: VkSurfaceFormatKHR;
 
 FRAME_COUNT :: 2;
 frame_index := 0;
-commandPool: VkCommandPool;
-commandBuffers: [FRAME_COUNT] VkCommandBuffer;
-frameFences: [FRAME_COUNT] VkFence; // Create with VK_FENCE_CREATE_SIGNALED_BIT.
-imageAvailableSemaphores: [FRAME_COUNT] VkSemaphore;
-renderFinishedSemaphores: [FRAME_COUNT] VkSemaphore;
+command_pool: VkCommandPool;
+command_buffers: [FRAME_COUNT] VkCommandBuffer;
+frame_fences: [FRAME_COUNT] VkFence; // Create with VK_FENCE_CREATE_SIGNALED_BIT.
+image_available_semaphores: [FRAME_COUNT] VkSemaphore;
+render_finished_semaphores: [FRAME_COUNT] VkSemaphore;
 
+#import "String";
+#import "System";
 Simpler :: #import "Simpler";
 
 main :: () {
+    executable_path := path_strip_filename(get_path_of_running_executable());
+    set_working_directory(executable_path);
+
     Simpler.init_logger(Simpler.simpler_logger);
     defer Simpler.deinit_logger();
 
@@ -88,11 +93,11 @@ main :: () {
     if !device return;
     defer destroy_device(device);
 
-    if !init_swapchain(surface, device) {
+    if !create_swapchain(surface, device) {
         log("Swapchain initialization failed.");
         return;
     }
-    defer deinit_swapchain(device, swapchain);
+    defer destroy_swapchain(device, swapchain);
 
     init_render(device);
     defer deinit_render(device);
@@ -384,115 +389,111 @@ destroy_device :: (device: VkDevice) {
 // vvvv CONTINUE HERE vvvv
 //////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
-init_swapchain :: (surface: VkSurfaceKHR, device: VkDevice) -> bool {
-    PRESENT_MODE_MAILBOX_IMAGE_COUNT :u32: 3;
-    PRESENT_MODE_DEFAULT_IMAGE_COUNT :u32: 2;
-
+create_swapchain :: (surface: VkSurfaceKHR, device: VkDevice) -> bool {
     // Use first available format
-    formatCount : u32 = 1;
-    vkGetPhysicalDeviceSurfaceFormatsKHR(physical_device, surface, *formatCount, null); // suppress validation layer
-    vkGetPhysicalDeviceSurfaceFormatsKHR(physical_device, surface, *formatCount, *surfaceFormat);
-    surfaceFormat.format = ifx surfaceFormat.format == .UNDEFINED then .B8G8R8A8_UNORM else surfaceFormat.format;
+    format_count: u32 = 1;
+    vkGetPhysicalDeviceSurfaceFormatsKHR(physical_device, surface, *format_count, null); // suppress validation layer
+    vkGetPhysicalDeviceSurfaceFormatsKHR(physical_device, surface, *format_count, *surface_format);
+    surface_format.format = ifx surface_format.format == .UNDEFINED then .B8G8R8A8_UNORM else surface_format.format;
 
-    presentModeCount : u32 = 0;
-    vkGetPhysicalDeviceSurfacePresentModesKHR(physical_device, surface, *presentModeCount, null);
-    presentModes: [MAX_PRESENT_MODE_COUNT]VkPresentModeKHR;
-    presentModeCount = min(presentModeCount, MAX_PRESENT_MODE_COUNT);
-    vkGetPhysicalDeviceSurfacePresentModesKHR(physical_device, surface, *presentModeCount, presentModes.data);
+    present_mode_count: u32 = 0;
+    vkGetPhysicalDeviceSurfacePresentModesKHR(physical_device, surface, *present_mode_count, null);
+    present_modes: [MAX_PRESENT_MODE_COUNT] VkPresentModeKHR;
+    present_mode_count = min(present_mode_count, MAX_PRESENT_MODE_COUNT);
+    vkGetPhysicalDeviceSurfacePresentModesKHR(physical_device, surface, *present_mode_count, present_modes.data);
 
-    presentMode : VkPresentModeKHR = .FIFO_KHR;   // always supported.
-    for 0..presentModeCount-1 {
-        if presentModes[it] == .MAILBOX_KHR {
-            presentMode = .MAILBOX_KHR;
+    present_mode: VkPresentModeKHR = .FIFO_KHR;   // always supported.
+    for 0..present_mode_count-1 {
+        if present_modes[it] == .MAILBOX_KHR {
+            present_mode = .MAILBOX_KHR;
             break;
         }
     }
 
-    swapchainImageCount = ifx presentMode == .MAILBOX_KHR  then PRESENT_MODE_MAILBOX_IMAGE_COUNT else  PRESENT_MODE_DEFAULT_IMAGE_COUNT;
+    PRESENT_MODE_MAILBOX_IMAGE_COUNT: u32 : 3;
+    PRESENT_MODE_DEFAULT_IMAGE_COUNT: u32 : 2;
+    swapchain_image_count = ifx present_mode == .MAILBOX_KHR then PRESENT_MODE_MAILBOX_IMAGE_COUNT else PRESENT_MODE_DEFAULT_IMAGE_COUNT;
 
-    surfaceCapabilities: VkSurfaceCapabilitiesKHR;
-    vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical_device, surface, *surfaceCapabilities);
+    surface_capabilities: VkSurfaceCapabilitiesKHR;
+    vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical_device, surface, *surface_capabilities);
 
-    swapchainExtent = surfaceCapabilities.currentExtent;
-    if swapchainExtent.width == U32_MAX {
+    swapchain_extent = surface_capabilities.currentExtent;
+    if swapchain_extent.width == U32_MAX {
         // TODO: Why does this need width/height? When would it be U32_MAX?
-        swapchainExtent.width  = clamp(width, surfaceCapabilities.minImageExtent.width, surfaceCapabilities.maxImageExtent.width);
-        swapchainExtent.height = clamp(height, surfaceCapabilities.minImageExtent.height, surfaceCapabilities.maxImageExtent.height);
+        swapchain_extent.width  = clamp(width, surface_capabilities.minImageExtent.width, surface_capabilities.maxImageExtent.width);
+        swapchain_extent.height = clamp(height, surface_capabilities.minImageExtent.height, surface_capabilities.maxImageExtent.height);
     }
 
-    swapChainCreateInfo: VkSwapchainCreateInfoKHR;
-    {
-        swapChainCreateInfo.surface = surface;
+    swapchain_create_info := VkSwapchainCreateInfoKHR.{
+        surface          = surface,
+        minImageCount    = swapchain_image_count,
+        imageFormat      = surface_format.format,
+        imageColorSpace  = surface_format.colorSpace,
+        imageExtent      = swapchain_extent,
+        imageArrayLayers = 1, // 2 for stere,
+        imageUsage       = .COLOR_ATTACHMENT_BIT | .TRANSFER_DST_BIT,
+        imageSharingMode = .EXCLUSIVE,
+        preTransform     = surface_capabilities.currentTransform,
+        compositeAlpha   = .OPAQUE_BIT_KHR,
+        presentMode      = present_mode,
+        clipped          = VK_TRUE,
+    };
 
-        using,except(surface) swapChainCreateInfo;
-        minImageCount               = swapchainImageCount;
-        imageFormat                 = surfaceFormat.format;
-        imageColorSpace             = surfaceFormat.colorSpace;
-        imageExtent                 = swapchainExtent;
-        imageArrayLayers            = 1; // 2 for stereo
-        imageUsage                  |= .COLOR_ATTACHMENT_BIT;
-        imageUsage                  |=  .TRANSFER_DST_BIT;
-        imageSharingMode            = .EXCLUSIVE;
-        preTransform                = surfaceCapabilities.currentTransform;
-        compositeAlpha              = .OPAQUE_BIT_KHR;
-        presentMode                 = presentMode;
-        clipped                     = VK_TRUE;
-    }
-
-    result := vkCreateSwapchainKHR(device, *swapChainCreateInfo, null, *swapchain);
+    result := vkCreateSwapchainKHR(device, *swapchain_create_info, null, *swapchain);
     if result != .SUCCESS {
         return false;
     }
 
-    vkGetSwapchainImagesKHR(device, swapchain, *swapchainImageCount, null);
-    vkGetSwapchainImagesKHR(device, swapchain, *swapchainImageCount, swapchainImages.data);
+    vkGetSwapchainImagesKHR(device, swapchain, *swapchain_image_count, null);
+    vkGetSwapchainImagesKHR(device, swapchain, *swapchain_image_count, swapchain_images.data);
 
     return true;
 }
 
-deinit_swapchain :: (device: VkDevice, swapchain: VkSwapchainKHR) {
+destroy_swapchain :: (device: VkDevice, swapchain: VkSwapchainKHR) {
     vkDestroySwapchainKHR(device, swapchain, null);
 }
 
 init_render :: (device: VkDevice) {
     log("init_render");
 
-    commandPoolCreateInfo: VkCommandPoolCreateInfo;
-    commandPoolCreateInfo.flags            = .RESET_COMMAND_BUFFER_BIT;
-    commandPoolCreateInfo.queueFamilyIndex = queue_family_index;
-    vkCreateCommandPool(device, *commandPoolCreateInfo, null, *commandPool);
+    command_pool_create_info := VkCommandPoolCreateInfo.{
+        flags            = .RESET_COMMAND_BUFFER_BIT,
+        queueFamilyIndex = queue_family_index,
+    };
+    vkCreateCommandPool(device, *command_pool_create_info, null, *command_pool);
 
-    commandBufferAllocInfo: VkCommandBufferAllocateInfo;
-    commandBufferAllocInfo.commandPool        = commandPool;
-    commandBufferAllocInfo.level              = .PRIMARY;
-    commandBufferAllocInfo.commandBufferCount = FRAME_COUNT;
+    command_buffer_allocate_info := VkCommandBufferAllocateInfo.{
+        commandPool        = command_pool,
+        level              = .PRIMARY,
+        commandBufferCount = FRAME_COUNT,
+    };
+    vkAllocateCommandBuffers(device, *command_buffer_allocate_info, command_buffers.data);
 
-    vkAllocateCommandBuffers(device, *commandBufferAllocInfo, commandBuffers.data);
+    semaphore_create_info: VkSemaphoreCreateInfo;
+    vkCreateSemaphore(device, *semaphore_create_info, null, *image_available_semaphores[0]);
+    vkCreateSemaphore(device, *semaphore_create_info, null, *image_available_semaphores[1]);
+    vkCreateSemaphore(device, *semaphore_create_info, null, *render_finished_semaphores[0]);
+    vkCreateSemaphore(device, *semaphore_create_info, null, *render_finished_semaphores[1]);
 
-    semaphoreCreateInfo: VkSemaphoreCreateInfo;
-    vkCreateSemaphore(device, *semaphoreCreateInfo, null, *imageAvailableSemaphores[0]);
-    vkCreateSemaphore(device, *semaphoreCreateInfo, null, *imageAvailableSemaphores[1]);
-    vkCreateSemaphore(device, *semaphoreCreateInfo, null, *renderFinishedSemaphores[0]);
-    vkCreateSemaphore(device, *semaphoreCreateInfo, null, *renderFinishedSemaphores[1]);
-
-    fenceCreateInfo: VkFenceCreateInfo;
-    fenceCreateInfo.flags = .SIGNALED_BIT;
-
-    vkCreateFence(device, *fenceCreateInfo, null, *frameFences[0]);
-    vkCreateFence(device, *fenceCreateInfo, null, *frameFences[1]);
+    fence_create_info := VkFenceCreateInfo.{
+        flags = .SIGNALED_BIT,
+    };
+    vkCreateFence(device, *fence_create_info, null, *frame_fences[0]);
+    vkCreateFence(device, *fence_create_info, null, *frame_fences[1]);
 }
 
 deinit_render :: (device: VkDevice) {
     log("deinit_render");
 
     vkDeviceWaitIdle(device);
-    vkDestroyFence(device, frameFences[0], null);
-    vkDestroyFence(device, frameFences[1], null);
-    vkDestroySemaphore(device, renderFinishedSemaphores[0], null);
-    vkDestroySemaphore(device, renderFinishedSemaphores[1], null);
-    vkDestroySemaphore(device, imageAvailableSemaphores[0], null);
-    vkDestroySemaphore(device, imageAvailableSemaphores[1], null);
-    vkDestroyCommandPool(device, commandPool, null);
+    vkDestroyFence(device, frame_fences[0], null);
+    vkDestroyFence(device, frame_fences[1], null);
+    vkDestroySemaphore(device, render_finished_semaphores[0], null);
+    vkDestroySemaphore(device, render_finished_semaphores[1], null);
+    vkDestroySemaphore(device, image_available_semaphores[0], null);
+    vkDestroySemaphore(device, image_available_semaphores[1], null);
+    vkDestroyCommandPool(device, command_pool, null);
 }
 
 draw_frame :: (device: VkDevice) {
@@ -502,22 +503,22 @@ draw_frame :: (device: VkDevice) {
 
     frame_index += 1;
     index := frame_index % FRAME_COUNT;
-    vkWaitForFences(device, 1, *frameFences[index], VK_TRUE, u64_high);
-    vkResetFences(device, 1, *frameFences[index]);
+    vkWaitForFences(device, 1, *frame_fences[index], VK_TRUE, u64_high);
+    vkResetFences(device, 1, *frame_fences[index]);
 
-    imageIndex: u32;
-    vkAcquireNextImageKHR(device, swapchain, u64_high, imageAvailableSemaphores[index], VK_NULL_HANDLE, *imageIndex);
+    swapchain_image_index: u32;
+    vkAcquireNextImageKHR(device, swapchain, u64_high, image_available_semaphores[index], VK_NULL_HANDLE, *swapchain_image_index);
 
-    beginInfo: VkCommandBufferBeginInfo;
-    beginInfo.flags = .ONE_TIME_SUBMIT_BIT;
-
-    vkBeginCommandBuffer(commandBuffers[index], *beginInfo);
+    begin_info := VkCommandBufferBeginInfo.{
+        flags = .ONE_TIME_SUBMIT_BIT
+    };
+    vkBeginCommandBuffer(command_buffers[index], *begin_info);
 
     // @@ ...
 
 
     // Clear frame.
-    subResourceRange := VkImageSubresourceRange.{
+    subresource_range := VkImageSubresourceRange.{
         aspectMask     = .COLOR_BIT,
         baseMipLevel   = 0,
         levelCount     = VK_REMAINING_MIP_LEVELS,
@@ -526,21 +527,21 @@ draw_frame :: (device: VkDevice) {
     };
 
     // Change layout of image to be optimal for clearing
-    imgMemoryBarrier := VkImageMemoryBarrier.{
+    image_memory_barrier := VkImageMemoryBarrier.{
         srcAccessMask       = 0,
         dstAccessMask       = .TRANSFER_WRITE_BIT,
         oldLayout           = .UNDEFINED,
         newLayout           = .TRANSFER_DST_OPTIMAL,
         srcQueueFamilyIndex = queue_family_index,
         dstQueueFamilyIndex = queue_family_index,
-        image               = swapchainImages[imageIndex],
-        subresourceRange    = subResourceRange,
+        image               = swapchain_images[swapchain_image_index],
+        subresourceRange    = subresource_range,
     };
 
-    vkCmdPipelineBarrier(commandBuffers[index], .TRANSFER_BIT, .TRANSFER_BIT,
-                         0, 0, null, 0, null, 1, *imgMemoryBarrier);
+    vkCmdPipelineBarrier(command_buffers[index], .TRANSFER_BIT, .TRANSFER_BIT,
+                         0, 0, null, 0, null, 1, *image_memory_barrier);
 
-    clearColor: VkClearColorValue;
+    clear_color: VkClearColorValue;
     {
         // Pick a color with which to clear the screen.
         color1 := Vector4.{1,  1, 0, 1};
@@ -550,44 +551,44 @@ draw_frame :: (device: VkDevice) {
         t := cos(cast(float) now) * .3 + .7;
         Clamp(*t, 0, 1);
         color := lerp(color1, color2, t);
-        clearColor._float32 = color.component;
-        // clearColor._float32 = float.[1, 1, 0, 1];
+        clear_color._float32 = color.component;
+        // clear_color._float32 = float.[1, 1, 0, 1];
     }
 
-    vkCmdClearColorImage(commandBuffers[index], swapchainImages[imageIndex], .TRANSFER_DST_OPTIMAL, *clearColor, 1, *subResourceRange);
+    vkCmdClearColorImage(command_buffers[index], swapchain_images[swapchain_image_index], .TRANSFER_DST_OPTIMAL, *clear_color, 1, *subresource_range);
 
     // Change layout of image to be optimal for presenting
-    imgMemoryBarrier.srcAccessMask = .TRANSFER_WRITE_BIT;
-    imgMemoryBarrier.dstAccessMask = .MEMORY_READ_BIT;
-    imgMemoryBarrier.oldLayout     = .TRANSFER_DST_OPTIMAL;
-    imgMemoryBarrier.newLayout     = .PRESENT_SRC_KHR;
-    //imgMemoryBarrier.srcQueueFamilyIndex = queue_family_index;
-    //imgMemoryBarrier.dstQueueFamilyIndex = queue_family_index;
-    //imgMemoryBarrier.image = swapchainImages[imageIndex];
-    //imgMemoryBarrier.subresourceRange = subResourceRange;
-    vkCmdPipelineBarrier(commandBuffers[index], .TRANSFER_BIT, .BOTTOM_OF_PIPE_BIT,
-        0, 0, null, 0, null, 1, *imgMemoryBarrier);
+    image_memory_barrier.srcAccessMask = .TRANSFER_WRITE_BIT;
+    image_memory_barrier.dstAccessMask = .MEMORY_READ_BIT;
+    image_memory_barrier.oldLayout     = .TRANSFER_DST_OPTIMAL;
+    image_memory_barrier.newLayout     = .PRESENT_SRC_KHR;
+    //image_memory_barrier.srcQueueFamilyIndex = queue_family_index;
+    //image_memory_barrier.dstQueueFamilyIndex = queue_family_index;
+    //image_memory_barrier.image = swapchain_images[swapchain_image_index];
+    //image_memory_barrier.subresourceRange = subresource_range;
+    vkCmdPipelineBarrier(command_buffers[index], .TRANSFER_BIT, .BOTTOM_OF_PIPE_BIT,
+        0, 0, null, 0, null, 1, *image_memory_barrier);
 
-    vkEndCommandBuffer(commandBuffers[index]);
+    vkEndCommandBuffer(command_buffers[index]);
 
-    submitInfo := VkSubmitInfo.{
+    submit_info := VkSubmitInfo.{
         waitSemaphoreCount   = 1,
-        pWaitSemaphores      = *imageAvailableSemaphores[index],
+        pWaitSemaphores      = *image_available_semaphores[index],
         pWaitDstStageMask    = VkPipelineStageFlags.[.COLOR_ATTACHMENT_OUTPUT_BIT].data,
         commandBufferCount   = 1,
-        pCommandBuffers      = *commandBuffers[index],
+        pCommandBuffers      = *command_buffers[index],
         signalSemaphoreCount = 1,
-        pSignalSemaphores    = *renderFinishedSemaphores[index],
+        pSignalSemaphores    = *render_finished_semaphores[index],
     };
-    vkQueueSubmit(queue, 1, *submitInfo, frameFences[index]);
+    vkQueueSubmit(queue, 1, *submit_info, frame_fences[index]);
 
     // Present.
-    presentInfo := VkPresentInfoKHR.{
+    present_info := VkPresentInfoKHR.{
         waitSemaphoreCount = 1,
-        pWaitSemaphores    = *renderFinishedSemaphores[index],
+        pWaitSemaphores    = *render_finished_semaphores[index],
         swapchainCount     = 1,
         pSwapchains        = *swapchain,
-        pImageIndices      = *imageIndex,
+        pImageIndices      = *swapchain_image_index,
     };
-    vkQueuePresentKHR(queue, *presentInfo);
+    vkQueuePresentKHR(queue, *present_info);
 }
