@@ -128,16 +128,17 @@ main :: () {
 
 error_callback :: (error: s32, description: *u8) #c_call {
     push_context {
+        Simpler.remap_simpler_logger("Vulkan Error");
         log_error("Vulkan error %: %", error, to_string(description));
     }
 }
 
 debug_callback :: (flags: VkDebugReportFlagsEXT, objType: VkDebugReportObjectTypeEXT, obj: u64, location: u64, code: s32, layerPrefix: *u8, msg: *u8, userData: *void) -> VkBool32 #c_call {
     push_context {
+        Simpler.remap_simpler_logger("Vulkan Debug");
         // TODO: Log more params
-        log("Vulkan debug report: %", to_string(msg));
+        log("%", to_string(msg));
     }
-
     return VK_FALSE;
 }
 

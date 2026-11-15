@@ -7,5 +7,6 @@
 .DS_Store
 *.dSYM
 *.macbin
+*.sublime-workspace
 
 bin/log.txt

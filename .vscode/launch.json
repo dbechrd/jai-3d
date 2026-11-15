@@ -12,7 +12,7 @@
             "visualizerFile": "../jai/editor_support/msvc/jai.natvis",
             "program": "${workspaceFolder}/bin/3d.exe",
             "cwd": "${workspaceFolder}/bin",
-            "console": "newExternalWindow",
+            "console": "internalConsole",
         },
     ]
 }
