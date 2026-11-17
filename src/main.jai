@@ -46,10 +46,8 @@ queue_family_index:    u32;
 queue:                 VkQueue;
 
 MAX_PRESENT_MODE_COUNT :: 6; // At the moment in spec
-MAX_SWAPCHAIN_IMAGES   :: 3;
 swapchain: VkSwapchainKHR;
-swapchain_image_count: u32;
-swapchain_images: [MAX_SWAPCHAIN_IMAGES] VkImage;
+swapchain_images: [] VkImage;
 swapchain_extent: VkExtent2D;
 surface_format: VkSurfaceFormatKHR;
 
@@ -93,14 +91,11 @@ main :: () {
     if !device return;
     defer destroy_device(device);
 
-    if !create_swapchain(surface, device) {
-        log("Swapchain initialization failed.");
-        return;
-    }
+    if !create_swapchain(surface, device) return;
     defer destroy_swapchain(device, swapchain);
 
-    init_render(device);
-    defer deinit_render(device);
+    if !create_command_pool_and_barriers(device) return; 
+    defer destroy_command_pool_and_barriers(device);
 
     context.log_source = "";
 
@@ -145,15 +140,8 @@ debug_callback :: (flags: VkDebugReportFlagsEXT, objType: VkDebugReportObjectTyp
 log_available_vulkan_extensions :: () {
     log("Enumerating instance extensions.");
 
-    extension_count: u32;
-    extensions: [] VkExtensionProperties;
 
-    result := vkEnumerateInstanceExtensionProperties(null, *extension_count, null);
-    if result == .SUCCESS {
-        extensions := NewArray(extension_count, VkExtensionProperties, initialized=false,, temp);
-        result = vkEnumerateInstanceExtensionProperties(null, *extension_count, extensions.data);
-    }
-
+    extensions, result := vkEnumerateInstanceExtensionProperties(null,, temp);
     if result == .INCOMPLETE {
         Simpler.log_warn("Enumerating instance extensions returned INCOMPLETE on second query. Continuing anyway.");
     } else if result != .SUCCESS {
@@ -170,15 +158,7 @@ log_available_vulkan_extensions :: () {
 log_available_vulkan_instance_layers :: () {
     log("Enumerating instance layers.");
 
-    instance_layer_count: u32;
-    instance_layers: [] VkLayerProperties;
-
-    result := vkEnumerateInstanceLayerProperties(*instance_layer_count, null);
-    if result == .SUCCESS {
-        instance_layers = NewArray(instance_layer_count, VkLayerProperties, initialized=false,, temp);
-        result = vkEnumerateInstanceLayerProperties(*instance_layer_count, instance_layers.data);
-    }
-
+    instance_layers, result := vkEnumerateInstanceLayerProperties(,, temp);
     if result == .INCOMPLETE {
         Simpler.log_warn("Enumerating instance layers returned INCOMPLETE on second query. Continuing anyway.");
     } else if result != .SUCCESS {
@@ -299,15 +279,7 @@ destroy_surface :: (instance: VkInstance, surface: VkSurfaceKHR) {
 create_device :: (instance: VkInstance, surface: VkSurfaceKHR) -> VkDevice {
     log("Enumerating physical devices.");
 
-    physical_device_count: u32;
-    physical_devices: [] VkPhysicalDevice;
-
-    result := vkEnumeratePhysicalDevices(instance, *physical_device_count, null);
-    if result == .SUCCESS {
-        physical_devices = NewArray(physical_device_count, VkPhysicalDevice, initialized=false,, temp);
-        result := vkEnumeratePhysicalDevices(instance, *physical_device_count, physical_devices.data);
-    }
-
+    physical_devices, result := vkEnumeratePhysicalDevices(instance,, temp);
     if result == .INCOMPLETE {
         Simpler.log_warn("Enumerating physical devices returned INCOMPLETE on second query. Continuing anyway.");
     } else if result != .SUCCESS {
@@ -319,14 +291,9 @@ create_device :: (instance: VkInstance, surface: VkSurfaceKHR) -> VkDevice {
 
     // Find a queue family that can present on this device/surface
     for it_physical_device: physical_devices {
-        queue_family_count: u32;
-        queue_families: [] VkQueueFamilyProperties;
+        queue_families := vkGetPhysicalDeviceQueueFamilyProperties(it_physical_device,, temp);
 
-        vkGetPhysicalDeviceQueueFamilyProperties(it_physical_device, *queue_family_count, null);
-        queue_families = NewArray(queue_family_count, VkQueueFamilyProperties, initialized=false,, temp);
-        vkGetPhysicalDeviceQueueFamilyProperties(it_physical_device, *queue_family_count, queue_families.data);
-
-        log("Physical device #% supports % queues families.", it_index, queue_family_count);
+        log("Physical device #% supports % queues families.", it_index, queue_families.count);
 
         #if DEBUG {
             log("Queue families:");
@@ -386,41 +353,42 @@ destroy_device :: (device: VkDevice) {
     vkDestroyDevice(device, null);
 }
 
-//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-// vvvv CONTINUE HERE vvvv
-//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-
 create_swapchain :: (surface: VkSurfaceKHR, device: VkDevice) -> bool {
     // Use first available format
-    format_count: u32 = 1;
-    vkGetPhysicalDeviceSurfaceFormatsKHR(physical_device, surface, *format_count, null); // suppress validation layer
-    vkGetPhysicalDeviceSurfaceFormatsKHR(physical_device, surface, *format_count, *surface_format);
-    surface_format.format = ifx surface_format.format == .UNDEFINED then .B8G8R8A8_UNORM else surface_format.format;
-
-    present_mode_count: u32 = 0;
-    vkGetPhysicalDeviceSurfacePresentModesKHR(physical_device, surface, *present_mode_count, null);
-    present_modes: [MAX_PRESENT_MODE_COUNT] VkPresentModeKHR;
-    present_mode_count = min(present_mode_count, MAX_PRESENT_MODE_COUNT);
-    vkGetPhysicalDeviceSurfacePresentModesKHR(physical_device, surface, *present_mode_count, present_modes.data);
-
-    present_mode: VkPresentModeKHR = .FIFO_KHR;   // always supported.
-    for 0..present_mode_count-1 {
-        if present_modes[it] == .MAILBOX_KHR {
-            present_mode = .MAILBOX_KHR;
-            break;
-        }
+    surface_format.format = .B8G8R8A8_UNORM;
+    surface_formats, result := vkGetPhysicalDeviceSurfaceFormatsKHR(physical_device, surface,, temp);
+    if result == .SUCCESS && surface_formats[0].format != .UNDEFINED {
+        surface_format.format = surface_formats[0].format;
+    } else {
+        Simpler.log_warn("Querying physical device surface formats failed: %. Falling back on B8G8R8A8_UNORM.", result);
     }
 
-    PRESENT_MODE_MAILBOX_IMAGE_COUNT: u32 : 3;
-    PRESENT_MODE_DEFAULT_IMAGE_COUNT: u32 : 2;
-    swapchain_image_count = ifx present_mode == .MAILBOX_KHR then PRESENT_MODE_MAILBOX_IMAGE_COUNT else PRESENT_MODE_DEFAULT_IMAGE_COUNT;
+    // Use mailbox if possible, otherwise FIFO
+    present_mode: VkPresentModeKHR = .FIFO_KHR;
+    swapchain_image_count: u32 = 2;
+
+    present_modes:, result = vkGetPhysicalDeviceSurfacePresentModesKHR(physical_device, surface,, temp);
+    if result == .SUCCESS {
+        for present_modes {
+            if it == .MAILBOX_KHR {
+                present_mode = .MAILBOX_KHR;
+                swapchain_image_count = 3;
+                break;
+            }
+        }
+    } else {
+        Simpler.log_warn("Querying physical device surface present modes failed: %. Falling back on FIFO.", result);
+    }
 
     surface_capabilities: VkSurfaceCapabilitiesKHR;
-    vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical_device, surface, *surface_capabilities);
+    result = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical_device, surface, *surface_capabilities);
+    if result !=. SUCCESS {
+        log_error("Querying physical device surface capabilities failed: %", result);
+        return false;
+    }
 
     swapchain_extent = surface_capabilities.currentExtent;
     if swapchain_extent.width == U32_MAX {
-        // TODO: Why does this need width/height? When would it be U32_MAX?
         swapchain_extent.width  = clamp(width, surface_capabilities.minImageExtent.width, surface_capabilities.maxImageExtent.width);
         swapchain_extent.height = clamp(height, surface_capabilities.minImageExtent.height, surface_capabilities.maxImageExtent.height);
     }
@@ -440,13 +408,17 @@ create_swapchain :: (surface: VkSurfaceKHR, device: VkDevice) -> bool {
         clipped          = VK_TRUE,
     };
 
-    result := vkCreateSwapchainKHR(device, *swapchain_create_info, null, *swapchain);
+    result = vkCreateSwapchainKHR(device, *swapchain_create_info, null, *swapchain);
     if result != .SUCCESS {
+        log_error("Creating swapchain failed: %", result);
         return false;
     }
 
-    vkGetSwapchainImagesKHR(device, swapchain, *swapchain_image_count, null);
-    vkGetSwapchainImagesKHR(device, swapchain, *swapchain_image_count, swapchain_images.data);
+    swapchain_images, result = vkGetSwapchainImagesKHR(device, swapchain);
+    if result != .SUCCESS {
+        log_error("Querying swapchain images failed: %", result);
+        return false;
+    }
 
     return true;
 }
@@ -455,39 +427,77 @@ destroy_swapchain :: (device: VkDevice, swapchain: VkSwapchainKHR) {
     vkDestroySwapchainKHR(device, swapchain, null);
 }
 
-init_render :: (device: VkDevice) {
-    log("init_render");
+create_command_pool_and_barriers :: (device: VkDevice) -> bool {
+    log("create_command_pool_and_barriers");
 
     command_pool_create_info := VkCommandPoolCreateInfo.{
         flags            = .RESET_COMMAND_BUFFER_BIT,
         queueFamilyIndex = queue_family_index,
     };
-    vkCreateCommandPool(device, *command_pool_create_info, null, *command_pool);
+    result := vkCreateCommandPool(device, *command_pool_create_info, null, *command_pool);
+    if result != .SUCCESS {
+        log_error("Create command pool failed: %", result);
+        return false;
+    }
 
     command_buffer_allocate_info := VkCommandBufferAllocateInfo.{
         commandPool        = command_pool,
         level              = .PRIMARY,
         commandBufferCount = FRAME_COUNT,
     };
-    vkAllocateCommandBuffers(device, *command_buffer_allocate_info, command_buffers.data);
+    result = vkAllocateCommandBuffers(device, *command_buffer_allocate_info, command_buffers.data);
+    if result != .SUCCESS {
+        log_error("Allocate command buffers failed: %", result);
+        return false;
+    }
 
     semaphore_create_info: VkSemaphoreCreateInfo;
-    vkCreateSemaphore(device, *semaphore_create_info, null, *image_available_semaphores[0]);
-    vkCreateSemaphore(device, *semaphore_create_info, null, *image_available_semaphores[1]);
-    vkCreateSemaphore(device, *semaphore_create_info, null, *render_finished_semaphores[0]);
-    vkCreateSemaphore(device, *semaphore_create_info, null, *render_finished_semaphores[1]);
+    result = vkCreateSemaphore(device, *semaphore_create_info, null, *image_available_semaphores[0]);
+    if result != .SUCCESS {
+        log_error("Create image available semaphore [0] failed: %", result);
+        return false;
+    }
+    result = vkCreateSemaphore(device, *semaphore_create_info, null, *image_available_semaphores[1]);
+    if result != .SUCCESS {
+        log_error("Create image available semaphore [1] failed: %", result);
+        return false;
+    }
+    result = vkCreateSemaphore(device, *semaphore_create_info, null, *render_finished_semaphores[0]);
+    if result != .SUCCESS {
+        log_error("Create render finished semaphore [0] failed: %", result);
+        return false;
+    }
+    result = vkCreateSemaphore(device, *semaphore_create_info, null, *render_finished_semaphores[1]);
+    if result != .SUCCESS {
+        log_error("Create render finished semaphore [1] failed: %", result);
+        return false;
+    }
 
     fence_create_info := VkFenceCreateInfo.{
         flags = .SIGNALED_BIT,
     };
-    vkCreateFence(device, *fence_create_info, null, *frame_fences[0]);
-    vkCreateFence(device, *fence_create_info, null, *frame_fences[1]);
+    result = vkCreateFence(device, *fence_create_info, null, *frame_fences[0]);
+    if result != .SUCCESS {
+        log_error("Create frame fence [0] failed: %", result);
+        return false;
+    }
+    result = vkCreateFence(device, *fence_create_info, null, *frame_fences[1]);
+    if result != .SUCCESS {
+        log_error("Create frame fence [1] failed: %", result);
+        return false;
+    }
+
+    return true;
 }
 
-deinit_render :: (device: VkDevice) {
-    log("deinit_render");
+destroy_command_pool_and_barriers :: (device: VkDevice) {
+    log("destroy_command_pool_and_barriers");
 
-    vkDeviceWaitIdle(device);
+    result := vkDeviceWaitIdle(device);
+    if result != .SUCCESS {
+        Simpler.log_warn("Device wait idle failed: %. Will try to destroy command pool and barriers anyway.", result);
+    }
+
     vkDestroyFence(device, frame_fences[0], null);
     vkDestroyFence(device, frame_fences[1], null);
     vkDestroySemaphore(device, render_finished_semaphores[0], null);
@@ -496,6 +506,10 @@ deinit_render :: (device: VkDevice) {
     vkDestroySemaphore(device, image_available_semaphores[1], null);
     vkDestroyCommandPool(device, command_pool, null);
 }
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// vvvv CONTINUE HERE vvvv
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
 draw_frame :: (device: VkDevice) {
     //log("Frame %", frame_index);
