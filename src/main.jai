@@ -34,6 +34,8 @@
     #import "Windows";
 }
 
+#import "Print_Vars";
+
 DEBUG :: true;
 
 debug_callback_handle: VkDebugReportCallbackEXT;
@@ -51,13 +53,13 @@ swapchain_images: [] VkImage;
 swapchain_extent: VkExtent2D;
 surface_format: VkSurfaceFormatKHR;
 
-FRAME_COUNT :: 2;
+MAX_QUEUED_FRAMES :: 2;
 frame_index := 0;
 command_pool: VkCommandPool;
-command_buffers: [FRAME_COUNT] VkCommandBuffer;
-frame_fences: [FRAME_COUNT] VkFence; // Create with VK_FENCE_CREATE_SIGNALED_BIT.
-image_available_semaphores: [FRAME_COUNT] VkSemaphore;
-render_finished_semaphores: [FRAME_COUNT] VkSemaphore;
+command_buffers: [MAX_QUEUED_FRAMES] VkCommandBuffer;
+frame_fences: [MAX_QUEUED_FRAMES] VkFence; // Create with VK_FENCE_CREATE_SIGNALED_BIT.
+image_available_semaphores: [MAX_QUEUED_FRAMES] VkSemaphore;
+render_finished_semaphores: [MAX_QUEUED_FRAMES] VkSemaphore;
 
 #import "String";
 #import "System";
@@ -115,9 +117,28 @@ main :: () {
             }
         }
 
-        draw_frame(device);
+        if !draw_frame(device) break;
 
         reset_temporary_storage();
+    }
+}
+
+vk_check :: (result: VkResult, desc := "", loc := #caller_location, call := #caller_code) #expand {
+    if result != .SUCCESS {
+        // Negative errors in Vulkan are generally non-recoverable.
+        // Positive results are status codes (e.g. NOT_READY, TIMEOUT, INCOMPLETE) and should be handled by the application.
+        if result > 0 {
+            assert(false, "Positive VkResult should have been handled before this!");
+        }
+
+        builder: String_Builder;
+        print_to_builder(*builder, "% | %:%:% | %", result, path_filename(loc.fully_pathed_filename), loc.line_number, loc.character_number, #run get_code_name(call));
+        if desc {
+            print_to_builder(*builder, " // %", desc);
+        }
+        message := builder_to_string(*builder);
+        log_error(message, loc=loc);
+        `return false;
     }
 }
 
@@ -139,7 +160,6 @@ debug_callback :: (flags: VkDebugReportFlagsEXT, objType: VkDebugReportObjectTyp
 
 log_available_vulkan_extensions :: () {
     log("Enumerating instance extensions.");
-
 
     extensions, result := vkEnumerateInstanceExtensionProperties(null,, temp);
     if result == .INCOMPLETE {
@@ -381,11 +401,7 @@ create_swapchain :: (surface: VkSurfaceKHR, device: VkDevice) -> bool {
     }
 
     surface_capabilities: VkSurfaceCapabilitiesKHR;
-    result = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical_device, surface, *surface_capabilities);
-    if result !=. SUCCESS {
-        log_error("Querying physical device surface capabilities failed: %", result);
-        return false;
-    }
+    vk_check(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical_device, surface, *surface_capabilities));
 
     swapchain_extent = surface_capabilities.currentExtent;
     if swapchain_extent.width == U32_MAX {
@@ -407,12 +423,7 @@ create_swapchain :: (surface: VkSurfaceKHR, device: VkDevice) -> bool {
         presentMode      = present_mode,
         clipped          = VK_TRUE,
     };
-
-    result = vkCreateSwapchainKHR(device, *swapchain_create_info, null, *swapchain);
-    if result != .SUCCESS {
-        log_error("Creating swapchain failed: %", result);
-        return false;
-    }
+    vk_check(vkCreateSwapchainKHR(device, *swapchain_create_info, null, *swapchain));
 
     swapchain_images, result = vkGetSwapchainImagesKHR(device, swapchain);
     if result != .SUCCESS {
@@ -434,58 +445,26 @@ create_command_pool_and_barriers :: (device: VkDevice) -> bool {
         flags            = .RESET_COMMAND_BUFFER_BIT,
         queueFamilyIndex = queue_family_index,
     };
-    result := vkCreateCommandPool(device, *command_pool_create_info, null, *command_pool);
-    if result != .SUCCESS {
-        log_error("Create command pool failed: %", result);
-        return false;
-    }
+    vk_check(vkCreateCommandPool(device, *command_pool_create_info, null, *command_pool));
 
     command_buffer_allocate_info := VkCommandBufferAllocateInfo.{
         commandPool        = command_pool,
         level              = .PRIMARY,
-        commandBufferCount = FRAME_COUNT,
+        commandBufferCount = MAX_QUEUED_FRAMES,
     };
-    result = vkAllocateCommandBuffers(device, *command_buffer_allocate_info, command_buffers.data);
-    if result != .SUCCESS {
-        log_error("Allocate command buffers failed: %", result);
-        return false;
-    }
+    vk_check(vkAllocateCommandBuffers(device, *command_buffer_allocate_info, command_buffers.data));
 
     semaphore_create_info: VkSemaphoreCreateInfo;
-    result = vkCreateSemaphore(device, *semaphore_create_info, null, *image_available_semaphores[0]);
-    if result != .SUCCESS {
-        log_error("Create image available semaphore [0] failed: %", result);
-        return false;
-    }
-    result = vkCreateSemaphore(device, *semaphore_create_info, null, *image_available_semaphores[1]);
-    if result != .SUCCESS {
-        log_error("Create image available semaphore [1] failed: %", result);
-        return false;
-    }
-    result = vkCreateSemaphore(device, *semaphore_create_info, null, *render_finished_semaphores[0]);
-    if result != .SUCCESS {
-        log_error("Create render finished semaphore [0] failed: %", result);
-        return false;
-    }
-    result = vkCreateSemaphore(device, *semaphore_create_info, null, *render_finished_semaphores[1]);
-    if result != .SUCCESS {
-        log_error("Create render finished semaphore [1] failed: %", result);
-        return false;
-    }
+    vk_check(vkCreateSemaphore(device, *semaphore_create_info, null, *image_available_semaphores[0]));
+    vk_check(vkCreateSemaphore(device, *semaphore_create_info, null, *image_available_semaphores[1]));
+    vk_check(vkCreateSemaphore(device, *semaphore_create_info, null, *render_finished_semaphores[0]));
+    vk_check(vkCreateSemaphore(device, *semaphore_create_info, null, *render_finished_semaphores[1]));
 
     fence_create_info := VkFenceCreateInfo.{
         flags = .SIGNALED_BIT,
     };
-    result = vkCreateFence(device, *fence_create_info, null, *frame_fences[0]);
-    if result != .SUCCESS {
-        log_error("Create frame fence [0] failed: %", result);
-        return false;
-    }
-    result = vkCreateFence(device, *fence_create_info, null, *frame_fences[1]);
-    if result != .SUCCESS {
-        log_error("Create frame fence [1] failed: %", result);
-        return false;
-    }
+    vk_check(vkCreateFence(device, *fence_create_info, null, *frame_fences[0]));
+    vk_check(vkCreateFence(device, *fence_create_info, null, *frame_fences[1]));
 
     return true;
 }
@@ -511,23 +490,23 @@ destroy_command_pool_and_barriers :: (device: VkDevice) {
 // vvvv CONTINUE HERE vvvv
 //////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
-draw_frame :: (device: VkDevice) {
+draw_frame :: (device: VkDevice) -> bool {
     //log("Frame %", frame_index);
 
-    u64_low, u64_high := get_integer_range(u64);
-
     frame_index += 1;
-    index := frame_index % FRAME_COUNT;
-    vkWaitForFences(device, 1, *frame_fences[index], VK_TRUE, u64_high);
-    vkResetFences(device, 1, *frame_fences[index]);
+    index := frame_index % MAX_QUEUED_FRAMES;
+    vk_check(vkWaitForFences(device, 1, *frame_fences[index], VK_TRUE, U64_MAX));
+    vk_check(vkResetFences(device, 1, *frame_fences[index]));
 
     swapchain_image_index: u32;
-    vkAcquireNextImageKHR(device, swapchain, u64_high, image_available_semaphores[index], VK_NULL_HANDLE, *swapchain_image_index);
+    vk_check(vkAcquireNextImageKHR(device, swapchain, U64_MAX, image_available_semaphores[index], VK_NULL_HANDLE, *swapchain_image_index));
+
+    // TODO: Investigate https://docs.vulkan.org/spec/latest/chapters/pipelines.html#pipelines-cache eventually, time it
 
     begin_info := VkCommandBufferBeginInfo.{
         flags = .ONE_TIME_SUBMIT_BIT
     };
-    vkBeginCommandBuffer(command_buffers[index], *begin_info);
+    vk_check(vkBeginCommandBuffer(command_buffers[index], *begin_info));
 
     // @@ ...
 
@@ -584,7 +563,7 @@ draw_frame :: (device: VkDevice) {
     vkCmdPipelineBarrier(command_buffers[index], .TRANSFER_BIT, .BOTTOM_OF_PIPE_BIT,
         0, 0, null, 0, null, 1, *image_memory_barrier);
 
-    vkEndCommandBuffer(command_buffers[index]);
+    vk_check(vkEndCommandBuffer(command_buffers[index]));
 
     submit_info := VkSubmitInfo.{
         waitSemaphoreCount   = 1,
@@ -595,7 +574,7 @@ draw_frame :: (device: VkDevice) {
         signalSemaphoreCount = 1,
         pSignalSemaphores    = *render_finished_semaphores[index],
     };
-    vkQueueSubmit(queue, 1, *submit_info, frame_fences[index]);
+    vk_check(vkQueueSubmit(queue, 1, *submit_info, frame_fences[index]));
 
     // Present.
     present_info := VkPresentInfoKHR.{
@@ -605,5 +584,7 @@ draw_frame :: (device: VkDevice) {
         pSwapchains        = *swapchain,
         pImageIndices      = *swapchain_image_index,
     };
-    vkQueuePresentKHR(queue, *present_info);
+    vk_check(vkQueuePresentKHR(queue, *present_info));
+
+    return true;
 }
