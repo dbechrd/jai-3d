@@ -50,16 +50,21 @@ queue: VkQueue;
 
 MAX_PRESENT_MODE_COUNT :: 6; // At the moment in spec
 surface_format: VkSurfaceFormatKHR;
-swapchain: VkSwapchainKHR;
+swapchain_image_count: u32 = 2;
 swapchain_images: [] VkImage;
 swapchain_image_views: [] VkImageView;
+swapchain: VkSwapchainKHR;
+
+pipeline_layout: VkPipelineLayout;
+render_pass: VkRenderPass;
+graphics_pipeline: VkPipeline;
 
 MAX_QUEUED_FRAMES :: 2;
 frame_index := 0;
 command_pool: VkCommandPool;
 command_buffers: [MAX_QUEUED_FRAMES] VkCommandBuffer;
-image_available_semaphores: [MAX_QUEUED_FRAMES] VkSemaphore;
-render_finished_semaphores: [MAX_QUEUED_FRAMES] VkSemaphore;
+image_available_semaphores: [] VkSemaphore;
+render_finished_semaphores: [] VkSemaphore;
 frame_fences: [MAX_QUEUED_FRAMES] VkFence; // Create with VK_FENCE_CREATE_SIGNALED_BIT.
 
 #import "String";
@@ -97,8 +102,11 @@ main :: () {
     if !create_swapchain_and_image_views(surface, device) return;
     defer destroy_swapchain_and_image_views(device, swapchain);
 
+    if !create_render_pass(device) return;
+    defer destroy_render_pass(device);
+
     if !create_graphics_pipeline(device) return;
-    defer destroy_graphics_pipeline();
+    defer destroy_graphics_pipeline(device);
 
     if !create_command_pool_and_barriers(device) return; 
     defer destroy_command_pool_and_barriers(device);
@@ -149,7 +157,7 @@ VK_CHECK :: (result: VkResult, desc := "", loc := #caller_location, call := #cal
 
 error_callback :: (error: s32, description: *u8) #c_call {
     push_context {
-        lumberjack_remap_context("Vulkan Error");
+        lumberjack_remap_context("Vulkan_Error");
         log_error("Vulkan error %: %", error, to_string(description));
     }
 }
@@ -158,9 +166,15 @@ debug_callback :: (flags: VkDebugReportFlagsEXT, objType: VkDebugReportObjectTyp
     location: u64, code: s32, layerPrefix: *u8, msg: *u8, userData: *void) -> VkBool32 #c_call
 {
     push_context {
-        lumberjack_remap_context("Vulkan Debug");
+        lumberjack_remap_context("Vulkan_Debug");
+        log_flags: Log_Flags;
+        if flags & .INFORMATION_BIT_EXT         then log_flags |= .VERBOSE_ONLY;
+        if flags & .WARNING_BIT_EXT             then log_flags |= .WARNING;
+        if flags & .PERFORMANCE_WARNING_BIT_EXT then log_flags |= .WARNING;
+        if flags & .ERROR_BIT_EXT               then log_flags |= .ERROR;
+        if flags & .DEBUG_BIT_EXT               then log_flags |= .VERY_VERBOSE_ONLY;
         // TODO: Log more params
-        log("%", to_string(msg));
+        log("\n%\n\n", to_string(msg), flags=log_flags);
     }
     return VK_FALSE;
 }
@@ -364,7 +378,7 @@ create_device :: (instance: VkInstance, surface: VkSurfaceKHR) -> VkDevice {
         ppEnabledLayerNames     = null,
         enabledExtensionCount   = enabled_extensions.count,
         ppEnabledExtensionNames = enabled_extensions.data,
-        pEnabledFeatures = null,
+        pEnabledFeatures        = null,  // this field is deprecated in vulkan 1.1, superseded by vkGetPhysicalDeviceFeatures2(), passed via DeviceCreateInfo.pNext
     };
 
     device: VkDevice;
@@ -395,7 +409,6 @@ create_swapchain_and_image_views :: (surface: VkSurfaceKHR, device: VkDevice) ->
 
     // Use mailbox if possible, otherwise FIFO
     present_mode: VkPresentModeKHR = .FIFO_KHR;
-    swapchain_image_count: u32 = 2;
 
     present_modes:, result = vkGetPhysicalDeviceSurfacePresentModesKHR(physical_device, surface,, temp);
     if result == .SUCCESS {
@@ -451,11 +464,11 @@ create_swapchain_and_image_views :: (surface: VkSurfaceKHR, device: VkDevice) ->
         viewType = ._2D,
         format = swapchain_create_info.imageFormat,
         subresourceRange = .{
-            aspectMask = .COLOR_BIT,
-            baseMipLevel = 0,
-            levelCount = 1,
+            aspectMask     = .COLOR_BIT,
+            baseMipLevel   = 0,
+            levelCount     = 1,
             baseArrayLayer = 0,
-            layerCount = 1,
+            layerCount     = 1,
         },
         components = .{
             r = .IDENTITY,
@@ -479,7 +492,70 @@ create_swapchain_and_image_views :: (surface: VkSurfaceKHR, device: VkDevice) ->
 }
 
 destroy_swapchain_and_image_views :: (device: VkDevice, swapchain: VkSwapchainKHR) {
+    for swapchain_image_views {
+        vkDestroyImageView(device, it, null);
+    }
+    array_reset(*swapchain_image_views);
     vkDestroySwapchainKHR(device, swapchain, null);
+}
+
+create_render_pass :: (device: VkDevice) -> success: bool {
+    color_attachment := VkAttachmentDescription.{
+        // flags          = VkAttachmentDescriptionFlags,
+        format         = surface_format.format,
+        samples        = ._1_BIT,
+        loadOp         = .CLEAR,
+        storeOp        = .STORE,
+        stencilLoadOp  = .DONT_CARE,
+        stencilStoreOp = .DONT_CARE,
+        initialLayout  = .UNDEFINED,
+        finalLayout    = .PRESENT_SRC_KHR,
+    };
+
+    color_attachment_reference := VkAttachmentReference.{
+        attachment = 0,
+        layout     = .COLOR_ATTACHMENT_OPTIMAL,
+    };
+
+    subpass := VkSubpassDescription.{
+        // flags                   = VkSubpassDescriptionFlags,
+        pipelineBindPoint       = .GRAPHICS,
+        // inputAttachmentCount    = 0,
+        // pInputAttachments       = *input_attachment_reference,
+        colorAttachmentCount    = 1,
+        pColorAttachments       = *color_attachment_reference,
+        // pResolveAttachments     =*VkAttachmentReference,  // for multi-sampling?
+        // pDepthStencilAttachment =*VkAttachmentReference,
+        // preserveAttachmentCount = u32,
+        // pPreserveAttachments    =*u32,
+    };
+
+    subpass_dependency := VkSubpassDependency.{
+        // srcSubpass      = u32,
+        // dstSubpass      = u32,
+        // srcStageMask    = VkPipelineStageFlags,
+        // dstStageMask    = VkPipelineStageFlags,
+        // srcAccessMask   = VkAccessFlags,
+        // dstAccessMask   = VkAccessFlags,
+        // dependencyFlags = VkDependencyFlags,
+    };
+
+    render_pass_create_info := VkRenderPassCreateInfo.{
+        attachmentCount = 1,
+        pAttachments    = *color_attachment,
+        subpassCount    = 1,
+        pSubpasses      = *subpass,
+        // dependencyCount = 0,
+        // pDependencies   = *subpass_dependency,
+    };
+    VK_CHECK(vkCreateRenderPass(device, *render_pass_create_info, null, *render_pass));
+
+    log("Created render_pass: %", render_pass);
+    return true;
+}
+
+destroy_render_pass :: (device: VkDevice) {
+    vkDestroyRenderPass(device, render_pass, null);
 }
 
 create_shader_module :: (device: VkDevice, filepath: string) -> success: bool, result: VkShaderModule = null {
@@ -508,17 +584,17 @@ create_graphics_pipeline :: (device: VkDevice) -> bool {
     defer vkDestroyShaderModule(device, shader_module, null);
 
     vert_pipeline_shader_stage_create_info := VkPipelineShaderStageCreateInfo.{
-        stage = .VERTEX_BIT,
+        stage  = .VERTEX_BIT,
         module = shader_module,
-        pName = "vertMain",
-        // pSpecializationInfo = *specialization_info,  // for specifying shader constants; not used here
+        pName  = "vertMain",
+     // pSpecializationInfo = *specialization_info,  // for specifying shader constants; not used here
     };
 
     frag_pipeline_shader_stage_create_info := VkPipelineShaderStageCreateInfo.{
-        stage = .FRAGMENT_BIT,
+        stage  = .FRAGMENT_BIT,
         module = shader_module,
-        pName = "fragMain",
-        // pSpecializationInfo = *specialization_info,  // for specifying shader constants; not used here
+        pName  = "fragMain",
+     // pSpecializationInfo = *specialization_info,  // for specifying shader constants; not used here
     };
 
     pipeline_shader_stages := VkPipelineShaderStageCreateInfo.[
@@ -526,37 +602,163 @@ create_graphics_pipeline :: (device: VkDevice) -> bool {
         frag_pipeline_shader_stage_create_info
     ];
 
-    dynamic_states := VkDynamicState.[ .VIEWPORT, .SCISSOR, .BLEND_CONSTANTS ];
+    // todo: for now, vertices are hard-coded in the shader
+    pipeline_vertex_input_state_create_info := VkPipelineVertexInputStateCreateInfo.{
+        // vertexBindingDescriptionCount   =  u32,
+        // pVertexBindingDescriptions      = *VkVertexInputBindingDescription,
+        // vertexAttributeDescriptionCount =  u32,
+        // pVertexAttributeDescriptions    = *VkVertexInputAttributeDescription,
+    };
+
+    pipeline_input_assembly_state_create_info := VkPipelineInputAssemblyStateCreateInfo.{
+        topology = .TRIANGLE_LIST,
+        // primitiveRestartEnable = VK_FALSE  // only relevant for strips
+    };
+    
+    // not used for anything, but required to be non-null
+    pipeline_tessellation_state_create_info := VkPipelineTessellationStateCreateInfo.{
+        // patchControlPoints = 0,
+    };
+    
+    // note: we're using dynamic viewport/scissor
+    pipeline_viewport_state_create_info := VkPipelineViewportStateCreateInfo.{
+        viewportCount = 1, //viewports.count,
+     // pViewports = viewports.data,
+        scissorCount = 1, //scissors.count,
+     // pScissors = scissors.data,
+    };
+    
+    pipeline_rasterization_state_create_info := VkPipelineRasterizationStateCreateInfo.{
+     // depthClampEnable        = VK_FALSE,    // "useful for shadow maps"? clamps fragments to near/far range rather than discarding
+     // rasterizerDiscardEnable = VK_FALSE,    // prevents fragments from rendering, useful for compute-only operations (particle systems?)
+        polygonMode             = .FILL,       // .LINE for wireframe, but making this dynamic requires an extension. try using a barycentric wireframe shader instead. could be cool.
+        cullMode                = .BACK_BIT,   // .NONE for debugging, culls backfaces
+        frontFace               = .CLOCKWISE,  // .COUNTER_CLOCKWISE, a silly OpenGL decision
+     // depthBiasEnable         = VK_FALSE,    // shadow maps
+     // depthBiasConstantFactor = 0.001,       // shadow maps
+     // depthBiasClamp          = 0,           // shadow maps, dunno what value
+     // depthBiasSlopeFactor    = 0,           // shadow maps, dunno what value
+        lineWidth               = 1.0,         // > 1.0 requires wideLines GPU feature
+    };
+    
+    // todo: requires enabling a physical device feature, disabled for now
+    pipeline_multisample_state_create_info := VkPipelineMultisampleStateCreateInfo.{
+        rasterizationSamples  = ._1_BIT,
+        sampleShadingEnable   = VK_FALSE,
+     // minSampleShading      = 1.0,
+     // pSampleMask           = VkSampleMask,
+     // alphaToCoverageEnable = VkBool32,
+     // alphaToOneEnable      = VkBool32,
+    };
+    
+    // todo: configure depth-testing and depth buffers
+    pipeline_depth_stencil_state_create_info := VkPipelineDepthStencilStateCreateInfo.{
+        //depthTestEnable       = VkBool32,
+        //depthWriteEnable      = VkBool32,
+        //depthCompareOp        = VkCompareOp,
+        //depthBoundsTestEnable = VkBool32,
+        //stencilTestEnable     = VkBool32,
+        //front                 = VkStencilOpState,
+        //back                  = VkStencilOpState,
+        //minDepthBounds        = float,
+        //maxDepthBounds        = float,
+    };
+    
+    // Blend algorithm pseudocode (when enabled):
+    //
+    // finalColor.rgb = (srcColorBlendFactor * newColor.rgb) <colorBlendOp> (dstColorBlendFactor * oldColor.rgb);
+    // finalColor.a = (srcAlphaBlendFactor * newColor.a) <alphaBlendOp> (dstAlphaBlendFactor * oldColor.a);
+    // finalColor = finalColor & colorWriteMask;
+    //
+    pipeline_color_blend_attachment_state := VkPipelineColorBlendAttachmentState.{
+        blendEnable         = VK_TRUE,
+        srcColorBlendFactor = .SRC_ALPHA,
+        dstColorBlendFactor = .ONE_MINUS_SRC_ALPHA,
+        colorBlendOp        = .ADD,
+        srcAlphaBlendFactor = .ONE,
+        dstAlphaBlendFactor = .ZERO,
+        alphaBlendOp        = .ADD,
+        colorWriteMask      = .R_BIT | .G_BIT | .B_BIT | .A_BIT,
+    };
+    pipeline_color_blend_state_create_info := VkPipelineColorBlendStateCreateInfo.{
+        // logicOpEnable   = VK_FALSE,  // bitwise blending, for weird use-cases like inverted-color selection rectangles for non real-time applications
+        // logicOp         = .XOR,    // not used
+        attachmentCount = 1,
+        pAttachments    = *pipeline_color_blend_attachment_state,
+        //blendConstants  = [4] float,  // the CONSTANT blend color (when BlendFactor has CONSTANT in it), akin to glBlendColor(). not used.
+    };
+
+    dynamic_states := VkDynamicState.[ .VIEWPORT, .SCISSOR, ]; //.BLEND_CONSTANTS ];
     pipeline_dynamic_state_create_info := VkPipelineDynamicStateCreateInfo.{
         dynamicStateCount = dynamic_states.count,
         pDynamicStates = dynamic_states.data,
     };
 
+    // descriptor_set_layout_bindings := VkDescriptorSetLayoutBinding.[
+    //     .{
+    //         //binding            =  u32,
+    //         //descriptorType     =  VkDescriptorType,
+    //         //descriptorCount    =  u32,
+    //         //stageFlags         =  VkShaderStageFlags,
+    //         //pImmutableSamplers = *VkSampler,
+    //     }
+    // ];
+    // descriptor_set_layout_create_info := VkDescriptorSetLayoutCreateInfo.{
+    //     bindingCount = descriptor_set_layout_bindings.count,
+    //     pBindings = descriptor_set_layout_bindings.data,
+    // };
+    // descriptor_set_layout: VkDescriptorSetLayout;
+    // VK_CHECK(vkCreateDescriptorSetLayout(device, *descriptor_set_layout_create_info, null, *descriptor_set_layout));
+    // descriptor_set_layouts := VkDescriptorSetLayout.[descriptor_set_layout];
+    // push_constant_ranges := VkPushConstantRange.[
+    //     .{
+    //         // stageFlags = .VERTEX_BIT | .FRAGMENT_BIT,
+    //         //offset     = u32,
+    //         //size       = u32,
+    //     }
+    // ];
+
+    pipeline_layout_create_info := VkPipelineLayoutCreateInfo.{
+        setLayoutCount         = 0,  // descriptor_set_layouts.count
+     // pSetLayouts            = descriptor_set_layouts.data;
+        pushConstantRangeCount = 0,  // push_constant_ranges.count
+     // pPushConstantRanges    = push_constant_ranges.data,
+    };
+    VK_CHECK(vkCreatePipelineLayout(device, *pipeline_layout_create_info, null, *pipeline_layout));
+
     graphics_pipeline_create_info := VkGraphicsPipelineCreateInfo.{
         // flags               =  VkPipelineCreateFlags,
         stageCount          = pipeline_shader_stages.count,
         pStages             = pipeline_shader_stages.data,
-        // pVertexInputState   = *VkPipelineVertexInputStateCreateInfo,
-        // pInputAssemblyState = *VkPipelineInputAssemblyStateCreateInfo,
-        // pTessellationState  = *VkPipelineTessellationStateCreateInfo,
-        // pViewportState      = *VkPipelineViewportStateCreateInfo,
-        // pRasterizationState = *VkPipelineRasterizationStateCreateInfo,
-        // pMultisampleState   = *VkPipelineMultisampleStateCreateInfo,
-        // pDepthStencilState  = *VkPipelineDepthStencilStateCreateInfo,
-        // pColorBlendState    = *VkPipelineColorBlendStateCreateInfo,
+        pVertexInputState   = *pipeline_vertex_input_state_create_info,
+        pInputAssemblyState = *pipeline_input_assembly_state_create_info,
+        pTessellationState  = *pipeline_tessellation_state_create_info,
+        pViewportState      = *pipeline_viewport_state_create_info,
+        pRasterizationState = *pipeline_rasterization_state_create_info,
+        pMultisampleState   = *pipeline_multisample_state_create_info,
+        pDepthStencilState  = *pipeline_depth_stencil_state_create_info,
+        pColorBlendState    = *pipeline_color_blend_state_create_info,
         pDynamicState       = *pipeline_dynamic_state_create_info,
-        // layout              =  VkPipelineLayout,
-        // renderPass          =  VkRenderPass,
-        // subpass             =  u32,
-        // basePipelineHandle  =  VkPipeline,
+        layout              = pipeline_layout,
+        renderPass          = render_pass,
+        subpass             = 0,
+        // basePipelineHandle  =  VkPipeline, 
         // basePipelineIndex   =  s32,
+        // pNext = *PipelineRenderingCreateInfo,  // for dynamic rendering, we would do this
     };
+
+    // pipeline_cache: VkPipelineCache;
+    // vkCreatePipelineCache()
+    pipeline_cache := null;
+
+    VK_CHECK(vkCreateGraphicsPipelines(device, pipeline_cache, 1, *graphics_pipeline_create_info, null, *graphics_pipeline));
 
     return true;
 }
 
-destroy_graphics_pipeline :: () {
-
+destroy_graphics_pipeline :: (device: VkDevice) {
+    vkDestroyPipeline(device, graphics_pipeline, null);
+    vkDestroyPipelineLayout(device, pipeline_layout, null);
 }
 
 create_command_pool_and_barriers :: (device: VkDevice) -> bool {
@@ -575,11 +777,18 @@ create_command_pool_and_barriers :: (device: VkDevice) -> bool {
     };
     VK_CHECK(vkAllocateCommandBuffers(device, *command_buffer_allocate_info, command_buffers.data));
 
+    image_available_semaphores = NewArray(swapchain_image_count, VkSemaphore, initialized=false);
+    render_finished_semaphores = NewArray(swapchain_image_count, VkSemaphore, initialized=false);
+
     semaphore_create_info: VkSemaphoreCreateInfo;
-    VK_CHECK(vkCreateSemaphore(device, *semaphore_create_info, null, *image_available_semaphores[0]));
-    VK_CHECK(vkCreateSemaphore(device, *semaphore_create_info, null, *image_available_semaphores[1]));
-    VK_CHECK(vkCreateSemaphore(device, *semaphore_create_info, null, *render_finished_semaphores[0]));
-    VK_CHECK(vkCreateSemaphore(device, *semaphore_create_info, null, *render_finished_semaphores[1]));
+    for * image_available_semaphores {
+        VK_CHECK(vkCreateSemaphore(device, *semaphore_create_info, null, it));
+        log("Created image_available_semaphore #%: %", it_index, it.*);
+    }
+    for * render_finished_semaphores {
+        VK_CHECK(vkCreateSemaphore(device, *semaphore_create_info, null, it));
+        log("Created render_finished_semaphore #%: %", it_index, it.*);
+    }
 
     fence_create_info := VkFenceCreateInfo.{
         flags = .SIGNALED_BIT,
@@ -591,8 +800,6 @@ create_command_pool_and_barriers :: (device: VkDevice) -> bool {
 }
 
 destroy_command_pool_and_barriers :: (device: VkDevice) {
-    log("destroy_command_pool_and_barriers");
-
     result := vkDeviceWaitIdle(device);
     if result != .SUCCESS {
         log_warning("Device wait idle failed: %. Will try to destroy command pool and barriers anyway.", result);
@@ -600,27 +807,26 @@ destroy_command_pool_and_barriers :: (device: VkDevice) {
 
     vkDestroyFence(device, frame_fences[0], null);
     vkDestroyFence(device, frame_fences[1], null);
-    vkDestroySemaphore(device, render_finished_semaphores[0], null);
-    vkDestroySemaphore(device, render_finished_semaphores[1], null);
-    vkDestroySemaphore(device, image_available_semaphores[0], null);
-    vkDestroySemaphore(device, image_available_semaphores[1], null);
+    for image_available_semaphores {
+        vkDestroySemaphore(device, it, null);
+    }
+    for render_finished_semaphores {
+        vkDestroySemaphore(device, it, null);
+    }
     vkDestroyCommandPool(device, command_pool, null);
 }
 
-////////////////////////////////////////////////////////////////////////////////////////////////////
-// vvvv CONTINUE HERE vvvv
-////////////////////////////////////////////////////////////////////////////////////////////////////
-
 draw_frame :: (device: VkDevice) -> bool {
-    //log("Frame %", frame_index);
+    // log("Frame %", frame_index);
 
+    queue_frame_index := frame_index % MAX_QUEUED_FRAMES;
+    VK_CHECK(vkWaitForFences(device, 1, *frame_fences[queue_frame_index], VK_TRUE, U64_MAX));
+    VK_CHECK(vkResetFences(device, 1, *frame_fences[queue_frame_index]));
     frame_index += 1;
-    index := frame_index % MAX_QUEUED_FRAMES;
-    VK_CHECK(vkWaitForFences(device, 1, *frame_fences[index], VK_TRUE, U64_MAX));
-    VK_CHECK(vkResetFences(device, 1, *frame_fences[index]));
 
+    swapchain_image_semaphore_index := frame_index % swapchain_image_count;
     swapchain_image_index: u32;
-    VK_CHECK(vkAcquireNextImageKHR(device, swapchain, U64_MAX, image_available_semaphores[index],
+    VK_CHECK(vkAcquireNextImageKHR(device, swapchain, U64_MAX, image_available_semaphores[swapchain_image_semaphore_index],
         VK_NULL_HANDLE, *swapchain_image_index));
 
     //TODO: Investigate https://docs.vulkan.org/spec/latest/chapters/pipelines.html#pipelines-cache
@@ -628,7 +834,7 @@ draw_frame :: (device: VkDevice) -> bool {
     begin_info := VkCommandBufferBeginInfo.{
         flags = .ONE_TIME_SUBMIT_BIT
     };
-    VK_CHECK(vkBeginCommandBuffer(command_buffers[index], *begin_info));
+    VK_CHECK(vkBeginCommandBuffer(command_buffers[queue_frame_index], *begin_info));
 
     // @@ ...
 
@@ -654,7 +860,7 @@ draw_frame :: (device: VkDevice) -> bool {
         subresourceRange    = subresource_range,
     };
 
-    vkCmdPipelineBarrier(command_buffers[index], .TRANSFER_BIT, .TRANSFER_BIT, 0, 0, null, 0, null,
+    vkCmdPipelineBarrier(command_buffers[queue_frame_index], .TRANSFER_BIT, .TRANSFER_BIT, 0, 0, null, 0, null,
         1, *image_memory_barrier);
 
     clear_color: VkClearColorValue;
@@ -671,7 +877,7 @@ draw_frame :: (device: VkDevice) -> bool {
         // clear_color._float32 = float.[1, 1, 0, 1];
     }
 
-    vkCmdClearColorImage(command_buffers[index], swapchain_images[swapchain_image_index],
+    vkCmdClearColorImage(command_buffers[queue_frame_index], swapchain_images[swapchain_image_index],
         .TRANSFER_DST_OPTIMAL, *clear_color, 1, *subresource_range);
 
     // Change layout of image to be optimal for presenting
@@ -683,26 +889,25 @@ draw_frame :: (device: VkDevice) -> bool {
     //image_memory_barrier.dstQueueFamilyIndex = queue_family_index;
     //image_memory_barrier.image = swapchain_images[swapchain_image_index];
     //image_memory_barrier.subresourceRange = subresource_range;
-    vkCmdPipelineBarrier(command_buffers[index], .TRANSFER_BIT, .BOTTOM_OF_PIPE_BIT,
+    vkCmdPipelineBarrier(command_buffers[queue_frame_index], .TRANSFER_BIT, .BOTTOM_OF_PIPE_BIT,
         0, 0, null, 0, null, 1, *image_memory_barrier);
 
-    VK_CHECK(vkEndCommandBuffer(command_buffers[index]));
+    VK_CHECK(vkEndCommandBuffer(command_buffers[queue_frame_index]));
 
     submit_info := VkSubmitInfo.{
         waitSemaphoreCount   = 1,
-        pWaitSemaphores      = *image_available_semaphores[index],
+        pWaitSemaphores      = *image_available_semaphores[swapchain_image_semaphore_index],
         pWaitDstStageMask    = VkPipelineStageFlags.[.COLOR_ATTACHMENT_OUTPUT_BIT].data,
         commandBufferCount   = 1,
-        pCommandBuffers      = *command_buffers[index],
+        pCommandBuffers      = *command_buffers[queue_frame_index],
         signalSemaphoreCount = 1,
-        pSignalSemaphores    = *render_finished_semaphores[index],
+        pSignalSemaphores    = *render_finished_semaphores[swapchain_image_semaphore_index],
     };
-    VK_CHECK(vkQueueSubmit(queue, 1, *submit_info, frame_fences[index]));
+    VK_CHECK(vkQueueSubmit(queue, 1, *submit_info, frame_fences[queue_frame_index]));
 
-    // Present.
     present_info := VkPresentInfoKHR.{
         waitSemaphoreCount = 1,
-        pWaitSemaphores    = *render_finished_semaphores[index],
+        pWaitSemaphores    = *render_finished_semaphores[swapchain_image_semaphore_index],
         swapchainCount     = 1,
         pSwapchains        = *swapchain,
         pImageIndices      = *swapchain_image_index,

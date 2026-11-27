@@ -112,10 +112,9 @@ lumberjack_build_log_message :: (message: string, data: *void, info: Log_Info) -
                     if module_split.count > 1 {
                         log_source = split(module_split[module_split.count-1], "/",, temp)[0];
                         print_to_builder(*builder, "%", log_source);
-                        pad_right = 16;
                     }
-                }
-                if !pad_right {
+                    pad_right = 16;
+                } else {
                     print_to_builder(*builder, "%:%", info.location.fully_pathed_filename, info.location.line_number);
                     pad_right = 80;
                 }
