@@ -10,3 +10,4 @@
 *.sublime-workspace
 
 bin/log.txt
+*.spv

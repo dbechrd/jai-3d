@@ -13,6 +13,31 @@ build :: () {
     context.print_style.default_format_struct.use_long_form_if_more_than_this_many_members = -1;
     context.print_style.default_format_struct.use_newlines_if_long_form = true;
 
+    log("Compiling shaders...");
+    #import "Process";
+    working_directory := get_working_directory();
+    shader_source_path := tprint("%/bin/assets/shaders/shader.slang", working_directory);
+    slang_result := run_command(
+        "slangc",
+        shader_source_path,
+        "-target",
+        "spirv",
+        "-profile",
+        "spirv_1_4",
+        "-emit-spirv-directly",
+        "-fvk-use-entrypoint-name",
+        "-entry",
+        "vertMain",
+        "-entry",
+        "fragMain",
+        "-o",
+        "bin/assets/shaders/shader.spv",
+        working_directory=working_directory
+    );
+    if slang_result.type != .EXITED || slang_result.exit_code != 0 {
+        exit(1);
+    }
+
     w := compiler_create_workspace("Target Program (via build.jai)");
 
     args := get_build_options(w).compile_time_command_line;
