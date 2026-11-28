@@ -44,7 +44,12 @@ debug_callback_handle: VkDebugReportCallbackEXT;
 width: u32 = 640;
 height: u32 = 480;
 
+window: Window_Type;
+
+instance: VkInstance;
+surface: VkSurfaceKHR;
 physical_device: VkPhysicalDevice;
+device: VkDevice;
 queue_family_index: u32;
 queue: VkQueue;
 
@@ -80,42 +85,38 @@ main :: () {
 
     lumberjack_init("log.txt");
     defer lumberjack_deinit();
-
-    window := create_window(xx width, xx height, "3d");
-
     context.lumberjack.log_source = "Vulkan";
+
+    window = create_window(xx width, xx height, "3d");
 
     #if DEBUG {
         log_available_vulkan_extensions();
         log_available_vulkan_instance_layers();
     }
 
-    instance := create_instance();
-    if !instance return;
-    defer destroy_instance(instance);
+    if !create_instance() return;
+    defer destroy_instance();
 
-    surface := create_surface(instance, window);
-    if !surface return;
-    defer destroy_surface(instance, surface);
+    if !create_surface() return;
+    defer destroy_surface();
 
-    device := create_device(instance, surface);
-    if !device return;
-    defer destroy_device(device);
+    if !create_device() return;
+    defer destroy_device();
 
-    if !create_swapchain_and_image_views(surface, device) return;
-    defer destroy_swapchain_and_image_views(device, swapchain);
+    if !create_swapchain_and_image_views() return;
+    defer destroy_swapchain_and_image_views();
 
-    if !create_render_pass(device) return;
-    defer destroy_render_pass(device);
+    if !create_render_pass() return;
+    defer destroy_render_pass();
 
-    if !create_graphics_pipeline(device) return;
-    defer destroy_graphics_pipeline(device);
+    if !create_graphics_pipeline() return;
+    defer destroy_graphics_pipeline();
 
-    if !create_framebuffers(device) return;
-    defer destroy_framebuffers(device);
+    if !create_framebuffers() return;
+    defer destroy_framebuffers();
 
-    if !create_command_pool_and_barriers(device) return; 
-    defer destroy_command_pool_and_barriers(device);
+    if !create_command_pool_and_barriers() return; 
+    defer destroy_command_pool_and_barriers();
 
     context.lumberjack.log_source = "";
 
@@ -185,32 +186,32 @@ debug_callback :: (flags: VkDebugReportFlagsEXT, objType: VkDebugReportObjectTyp
     return VK_FALSE;
 }
 
-log_available_vulkan_extensions :: () {
+log_available_vulkan_extensions :: () -> bool {
     log("Enumerating instance extensions.");
 
     extensions, result := vkEnumerateInstanceExtensionProperties(null,, temp);
     if result == .INCOMPLETE {
         log_warning("Enumerating instance extensions returned INCOMPLETE on second query. Continuing anyway.");
-    } else if result != .SUCCESS {
-        log_error("Failed to enumerate instance extensions: %.", result);
-        return;
+    } else {
+        VK_CHECK(result, "vkEnumerateInstanceExtensionProperties");
     }
 
     log("Found % instance extensions:", extensions.count);
     for extensions {
         log("    % (v%)", to_string(it.extensionName.data), it.specVersion);
     }
+
+    return true;
 }
 
-log_available_vulkan_instance_layers :: () {
+log_available_vulkan_instance_layers :: () -> bool {
     log("Enumerating instance layers.");
 
     instance_layers, result := vkEnumerateInstanceLayerProperties(,, temp);
     if result == .INCOMPLETE {
         log_warning("Enumerating instance layers returned INCOMPLETE on second query. Continuing anyway.");
-    } else if result != .SUCCESS {
-        log_error("Failed to enumerate instance layers: %.", result);
-        return;
+    } else {
+        VK_CHECK(result, "vkEnumerateInstanceLayerProperties");
     }
 
     log("Found % instance layers:", instance_layers.count);
@@ -218,9 +219,11 @@ log_available_vulkan_instance_layers :: () {
         log("    (spec v.%, impl v.%) % \"%\"", it.specVersion, it.implementationVersion,
             to_string(it.layerName), to_string(it.description));
     }
+
+    return true;
 }
 
-create_instance :: () -> VkInstance {
+create_instance :: () -> bool {
     // Application Info
     app_info := VkApplicationInfo.{
         pApplicationName   = "Vulkan example",
@@ -257,7 +260,6 @@ create_instance :: () -> VkInstance {
         // debug_create_info.ppEnabledLayerNames = *u8.["VK_LAYER_LUNARG_standard_validation"].data;  // deprecated
         debug_create_info.ppEnabledLayerNames = *u8.["VK_LAYER_KHRONOS_validation"].data;
 
-        instance: VkInstance;
         result := vkCreateInstance(*debug_create_info, null, *instance);
 
         if result == .SUCCESS {
@@ -280,16 +282,14 @@ create_instance :: () -> VkInstance {
         }
     }
 
-    if result != .SUCCESS {
-        // TODO: if result == .VK_ERROR_EXTENSION_NOT_PRESENT then call vkEnumerateInstanceExtensionProperties() and compare to report which one does not exist
-        // TODO: if result == .VK_ERROR_LAYER_NOT_PRESENT then call vkEnumerateInstanceLayerProperties() and compare to report which one does not exist
-        log_error("Instance creation failed: %", result);
-        return null;
-    }
-    return instance;
+    // TODO: if result == .VK_ERROR_EXTENSION_NOT_PRESENT then call vkEnumerateInstanceExtensionProperties() and compare to report which one does not exist
+    // TODO: if result == .VK_ERROR_LAYER_NOT_PRESENT then call vkEnumerateInstanceLayerProperties() and compare to report which one does not exist
+    // else:
+    VK_CHECK(result, "vkCreateInstance");
+    return true;
 }
 
-destroy_instance :: (instance: VkInstance) {
+destroy_instance :: () {
     #if DEBUG {
         if debug_callback_handle {
             vkDestroyDebugReportCallbackEXT := vkGetInstanceProcAddr(instance, "vkDestroyDebugReportCallbackEXT").(PFN_vkDestroyDebugReportCallbackEXT);
@@ -299,42 +299,38 @@ destroy_instance :: (instance: VkInstance) {
         }
     }
     vkDestroyInstance(instance, null);
+    instance = null;
 }
 
-create_surface :: (instance: VkInstance, window: Window_Type) -> surface: VkSurfaceKHR {
+create_surface :: () -> bool {
     #if OS == .WINDOWS {
         create_info := VkWin32SurfaceCreateInfoKHR.{
             hinstance = GetModuleHandleW(null),
             hwnd = window,
         };
-        surface: VkSurfaceKHR;
-        result := vkCreateWin32SurfaceKHR(instance, *create_info, null, *surface);
+        VK_CHECK(vkCreateWin32SurfaceKHR(instance, *create_info, null, *surface));
     } else {
         // TODO: Non-Windows version
         log_error("Unsupported OS: %", OS);
-        return null;
+        return false;
     }
 
-    if result != .SUCCESS {
-        log("Surface creation failed: %.", result);
-        return null;
-    }
-    return surface;
+    return true;
 }
 
-destroy_surface :: (instance: VkInstance, surface: VkSurfaceKHR) {
+destroy_surface :: () {
     vkDestroySurfaceKHR(instance, surface, null);
+    surface = null;
 }
 
-create_device :: (instance: VkInstance, surface: VkSurfaceKHR) -> VkDevice {
+create_device :: () -> bool {
     log("Enumerating physical devices.");
 
     physical_devices, result := vkEnumeratePhysicalDevices(instance,, temp);
     if result == .INCOMPLETE {
         log_warning("Enumerating physical devices returned INCOMPLETE on second query. Continuing anyway.");
-    } else if result != .SUCCESS {
-        log_error("Failed to enumerate physical devices: %.", result);
-        return null;
+    } else {
+        VK_CHECK(result, "vkEnumeratePhysicalDevices");
     }
 
     log("Found % physical device(s).", physical_devices.count);
@@ -368,6 +364,11 @@ create_device :: (instance: VkInstance, surface: VkSurfaceKHR) -> VkDevice {
         }
     }
 
+    if !physical_device {
+        log_error("Failed to find physical device that supports present and graphics.");
+        return false;
+    }
+
     // Create a logical device and queue
     queue_create_info := VkDeviceQueueCreateInfo.{
         queueFamilyIndex = queue_family_index,
@@ -387,23 +388,18 @@ create_device :: (instance: VkInstance, surface: VkSurfaceKHR) -> VkDevice {
         pEnabledFeatures        = null,  // this field is deprecated in vulkan 1.1, superseded by vkGetPhysicalDeviceFeatures2(), passed via DeviceCreateInfo.pNext
     };
 
-    device: VkDevice;
-    result = vkCreateDevice(physical_device, *device_create_info, null, *device);
-
-    if result != .SUCCESS {
-        log_error("Device creation failed: %.", result);
-        return null;
-    }
+    VK_CHECK(vkCreateDevice(physical_device, *device_create_info, null, *device));
 
     vkGetDeviceQueue(device, queue_family_index, queueIndex=0, *queue);
-    return device;
+    return true;
 }
 
-destroy_device :: (device: VkDevice) {
+destroy_device :: () {
     vkDestroyDevice(device, null);
+    device = null;
 }
 
-create_swapchain_and_image_views :: (surface: VkSurfaceKHR, device: VkDevice) -> bool {
+create_swapchain_and_image_views :: () -> bool {
     // Use first available format
     surface_format.format = .B8G8R8A8_UNORM;
     surface_formats, result := vkGetPhysicalDeviceSurfaceFormatsKHR(physical_device, surface,, temp);
@@ -454,18 +450,18 @@ create_swapchain_and_image_views :: (surface: VkSurfaceKHR, device: VkDevice) ->
         imageArrayLayers = 1,
         imageUsage       = .COLOR_ATTACHMENT_BIT | .TRANSFER_DST_BIT,
         imageSharingMode = .EXCLUSIVE,
+     // queueFamilyIndexCount = u32;
+     // pQueueFamilyIndices   = *u32;
         preTransform     = surface_capabilities.currentTransform,
         compositeAlpha   = .OPAQUE_BIT_KHR,
         presentMode      = present_mode,
         clipped          = VK_TRUE,
+     // oldSwapchain     = VkSwapchainKHR,  // todo: use this to allow recreating swapchain without interrupting rendering
     };
     VK_CHECK(vkCreateSwapchainKHR(device, *swapchain_create_info, null, *swapchain));
 
     swapchain_images, result = vkGetSwapchainImagesKHR(device, swapchain);
-    if result != .SUCCESS {
-        log_error("Querying swapchain images failed: %", result);
-        return false;
-    }
+    VK_CHECK(result, "GetSwapchainImagesKHR");
 
     assert(swapchain_images.count == swapchain_image_count);
 
@@ -490,26 +486,24 @@ create_swapchain_and_image_views :: (surface: VkSurfaceKHR, device: VkDevice) ->
     swapchain_image_views = NewArray(swapchain_images.count, VkImageView, initialized=false);
     for swapchain_images {
         image_view_create_info.image = it;
-        result = vkCreateImageView(device, *image_view_create_info, null, *swapchain_image_views[it_index]);
-        if result != .SUCCESS {
-            log_error("Failed to create swapchain image view #%: %", it_index, result);
-            return false;
-        }
+        VK_CHECK(vkCreateImageView(device, *image_view_create_info, null, *swapchain_image_views[it_index]));
+        log("Created swapchain_image_view #%: %", it_index, swapchain_image_views[it_index].*);
     }
 
     return true;
 }
 
-destroy_swapchain_and_image_views :: (device: VkDevice, swapchain: VkSwapchainKHR) {
+destroy_swapchain_and_image_views :: () {
     for swapchain_image_views {
         vkDestroyImageView(device, it, null);
     }
     array_reset(*swapchain_image_views);
     array_reset(*swapchain_images);
     vkDestroySwapchainKHR(device, swapchain, null);
+    swapchain = null;
 }
 
-create_render_pass :: (device: VkDevice) -> success: bool {
+create_render_pass :: () -> success: bool {
     color_attachment := VkAttachmentDescription.{
         // flags          = VkAttachmentDescriptionFlags,
         format         = surface_format.format,
@@ -541,12 +535,12 @@ create_render_pass :: (device: VkDevice) -> success: bool {
     };
 
     subpass_dependency := VkSubpassDependency.{
-        // srcSubpass      = u32,
-        // dstSubpass      = u32,
-        // srcStageMask    = VkPipelineStageFlags,
-        // dstStageMask    = VkPipelineStageFlags,
-        // srcAccessMask   = VkAccessFlags,
-        // dstAccessMask   = VkAccessFlags,
+        srcSubpass      = VK_SUBPASS_EXTERNAL,  // the implicit subpass before the render pass
+        dstSubpass      = 0,
+        srcStageMask    = .COLOR_ATTACHMENT_OUTPUT_BIT,
+        dstStageMask    = .COLOR_ATTACHMENT_OUTPUT_BIT,
+        srcAccessMask   = 0,
+        dstAccessMask   = .COLOR_ATTACHMENT_WRITE_BIT,
         // dependencyFlags = VkDependencyFlags,
     };
 
@@ -555,8 +549,8 @@ create_render_pass :: (device: VkDevice) -> success: bool {
         pAttachments    = *color_attachment,
         subpassCount    = 1,
         pSubpasses      = *subpass,
-        // dependencyCount = 0,
-        // pDependencies   = *subpass_dependency,
+        dependencyCount = 1,
+        pDependencies   = *subpass_dependency,
     };
     VK_CHECK(vkCreateRenderPass(device, *render_pass_create_info, null, *render_pass));
 
@@ -564,16 +558,14 @@ create_render_pass :: (device: VkDevice) -> success: bool {
     return true;
 }
 
-destroy_render_pass :: (device: VkDevice) {
+destroy_render_pass :: () {
     vkDestroyRenderPass(device, render_pass, null);
+    render_pass = null;
 }
 
-create_shader_module :: (device: VkDevice, filepath: string) -> success: bool, result: VkShaderModule = null {
-    shader_data, success := read_entire_file(filepath);
-    if !success {
-        log_error("Failed to load shader: %", filepath);
-        return false;
-    }
+create_shader_module :: (filepath: string) -> success: bool, result: VkShaderModule = null {
+    shader_data, success := read_entire_file(filepath, log_errors=true);
+    if !success return false;
     defer free(shader_data);
 
     log("Loaded shader: % (% bytes)", filepath, shader_data.count);
@@ -588,8 +580,8 @@ create_shader_module :: (device: VkDevice, filepath: string) -> success: bool, r
     return true, shader_module;
 }
 
-create_graphics_pipeline :: (device: VkDevice) -> bool {
-    success, shader_module := create_shader_module(device, "assets/shaders/shader.spv");
+create_graphics_pipeline :: () -> bool {
+    success, shader_module := create_shader_module("assets/shaders/shader.spv");
     if !success return false;
     defer vkDestroyShaderModule(device, shader_module, null);
 
@@ -704,6 +696,8 @@ create_graphics_pipeline :: (device: VkDevice) -> bool {
         pDynamicStates = dynamic_states.data,
     };
 
+    // // Random code I wrote, not used yet:
+    //
     // descriptor_set_layout_bindings := VkDescriptorSetLayoutBinding.[
     //     .{
     //         //binding            =  u32,
@@ -760,18 +754,19 @@ create_graphics_pipeline :: (device: VkDevice) -> bool {
     // pipeline_cache: VkPipelineCache;
     // vkCreatePipelineCache()
     pipeline_cache := null;
-
     VK_CHECK(vkCreateGraphicsPipelines(device, pipeline_cache, 1, *graphics_pipeline_create_info, null, *graphics_pipeline));
 
     return true;
 }
 
-destroy_graphics_pipeline :: (device: VkDevice) {
+destroy_graphics_pipeline :: () {
     vkDestroyPipeline(device, graphics_pipeline, null);
+    graphics_pipeline = null;
     vkDestroyPipelineLayout(device, pipeline_layout, null);
+    pipeline_layout = null;
 }
 
-create_framebuffers :: (device: VkDevice) -> bool {
+create_framebuffers :: () -> bool {
     framebuffer_create_info := VkFramebufferCreateInfo.{
         renderPass      =  render_pass,
         attachmentCount =  1,
@@ -792,18 +787,16 @@ create_framebuffers :: (device: VkDevice) -> bool {
     return true;
 }
 
-destroy_framebuffers :: (device: VkDevice) {
+destroy_framebuffers :: () {
     for framebuffers {
         vkDestroyFramebuffer(device, it, null);
     }
     array_reset(*framebuffers);
 }
 
-create_command_pool_and_barriers :: (device: VkDevice) -> bool {
-    log("create_command_pool_and_barriers");
-
+create_command_pool_and_barriers :: () -> bool {
     command_pool_create_info := VkCommandPoolCreateInfo.{
-        flags            = .RESET_COMMAND_BUFFER_BIT,
+        flags            = .RESET_COMMAND_BUFFER_BIT,  // causes vkBeginCommandBuffer to implicitly reset the buffer (vkResetCommandBuffer)
         queueFamilyIndex = queue_family_index,
     };
     VK_CHECK(vkCreateCommandPool(device, *command_pool_create_info, null, *command_pool));
@@ -837,21 +830,41 @@ create_command_pool_and_barriers :: (device: VkDevice) -> bool {
     return true;
 }
 
-destroy_command_pool_and_barriers :: (device: VkDevice) {
+destroy_command_pool_and_barriers :: () {
     result := vkDeviceWaitIdle(device);
     if result != .SUCCESS {
         log_warning("Device wait idle failed: %. Will try to destroy command pool and barriers anyway.", result);
     }
 
-    vkDestroyFence(device, frame_fences[0], null);
-    vkDestroyFence(device, frame_fences[1], null);
+    for * frame_fences {
+        vkDestroyFence(device, it.*, null);
+        it.* = null;
+    }
+    
     for image_available_semaphores {
         vkDestroySemaphore(device, it, null);
     }
+    array_reset(*image_available_semaphores);
+
     for render_finished_semaphores {
         vkDestroySemaphore(device, it, null);
     }
+    array_reset(*render_finished_semaphores);
+
     vkDestroyCommandPool(device, command_pool, null);
+    command_pool = null;
+}
+
+recreate_swapchain :: () -> bool {
+    vkDeviceWaitIdle(device);
+
+    destroy_framebuffers();
+    destroy_swapchain_and_image_views();
+
+    if !create_swapchain_and_image_views() return false;
+    if !create_framebuffers() return false;
+
+    return true;
 }
 
 draw_frame :: (device: VkDevice) -> bool {
@@ -864,8 +877,19 @@ draw_frame :: (device: VkDevice) -> bool {
 
     swapchain_image_semaphore_index := frame_index % swapchain_images.count;
     swapchain_image_index: u32;
-    VK_CHECK(vkAcquireNextImageKHR(device, swapchain, U64_MAX, image_available_semaphores[swapchain_image_semaphore_index],
-        VK_NULL_HANDLE, *swapchain_image_index));
+
+    result := vkAcquireNextImageKHR(device, swapchain, U64_MAX,
+        image_available_semaphores[swapchain_image_semaphore_index], VK_NULL_HANDLE,
+        *swapchain_image_index);
+    if result == .ERROR_OUT_OF_DATE_KHR {
+        recreated := recreate_swapchain();
+        // present is not possible, even on success. wait until next frame.
+        return recreated;
+    } else if result == .SUBOPTIMAL_KHR {
+        // present the suboptimal frame, then recreate the swapchain when vkQueueSubmit returns SUBOPTIMAL below
+    } else {
+        VK_CHECK(result, "vkAcquireNextImageKHR");
+    }
 
     command_buffer := command_buffers[queue_frame_index];
 
@@ -909,10 +933,6 @@ draw_frame :: (device: VkDevice) -> bool {
     // image_memory_barrier.dstAccessMask = .MEMORY_READ_BIT;
     // image_memory_barrier.oldLayout     = .TRANSFER_DST_OPTIMAL;
     // image_memory_barrier.newLayout     = .PRESENT_SRC_KHR;
-    // //image_memory_barrier.srcQueueFamilyIndex = queue_family_index;
-    // //image_memory_barrier.dstQueueFamilyIndex = queue_family_index;
-    // //image_memory_barrier.image = swapchain_images[swapchain_image_index];
-    // //image_memory_barrier.subresourceRange = subresource_range;
     // vkCmdPipelineBarrier(command_buffer, .TRANSFER_BIT, .BOTTOM_OF_PIPE_BIT,
     //     0, 0, null, 0, null, 1, *image_memory_barrier);
 
@@ -965,8 +985,15 @@ draw_frame :: (device: VkDevice) -> bool {
         swapchainCount     = 1,
         pSwapchains        = *swapchain,
         pImageIndices      = *swapchain_image_index,
+     // pResults           = *VkResult  // only useful when there's multiple swapchains
     };
-    VK_CHECK(vkQueuePresentKHR(queue, *present_info));
+    // TODO: Handle failure more gracefully (fails on window resize)
+    result = vkQueuePresentKHR(queue, *present_info);
+    if result == .ERROR_OUT_OF_DATE_KHR || result == .SUBOPTIMAL_KHR {
+        if !recreate_swapchain() return false;
+    } else {
+        VK_CHECK(result, "vkQueuePresentKHR");
+    }
 
     return true;
 }
