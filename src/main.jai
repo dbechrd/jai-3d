@@ -41,10 +41,8 @@ DEBUG :: true;
 
 debug_callback_handle: VkDebugReportCallbackEXT;
 
-width: u32 = 640;
-height: u32 = 480;
-
 window: Window_Type;
+window_size := VkExtent2D.{ 640, 480 };
 
 instance: VkInstance;
 surface: VkSurfaceKHR;
@@ -80,6 +78,13 @@ frame_index := 0;
 #import "Lumberjack";
 
 main :: () {
+    seconds_since_init();  // force timer init
+    #if OS == .WINDOWS {
+        Windows :: #import "Windows";
+        Windows.SetProcessDPIAware();
+        Windows.timeBeginPeriod(1);
+    }
+
     executable_path := path_strip_filename(get_path_of_running_executable());
     set_working_directory(executable_path);
 
@@ -87,7 +92,7 @@ main :: () {
     defer lumberjack_deinit();
     context.lumberjack.log_source = "Vulkan";
 
-    window = create_window(xx width, xx height, "3d");
+    window = create_window(window_size.width, window_size.height, "3d");
 
     #if DEBUG {
         log_available_vulkan_extensions();
@@ -123,6 +128,10 @@ main :: () {
     quit := false;
     while !quit {
         update_window_events();
+        resizes := get_window_resizes();
+        for resizes if it.window == window {
+            window_size = .{ xx it.width, xx it.height };
+        }
 
         for events_this_frame {
             if it.type == {
@@ -136,7 +145,11 @@ main :: () {
             }
         }
 
-        if !draw_frame(device) break;
+        if !window_minimized && window_size.width && window_size.height {
+            if !draw_frame(device) break;
+        } else {
+            sleep_milliseconds(1);
+        }
 
         reset_temporary_storage();
     }
@@ -432,11 +445,11 @@ create_swapchain_and_image_views :: () -> bool {
     swapchain_extent = surface_capabilities.currentExtent;
     if swapchain_extent.width == U32_MAX {
         swapchain_extent.width = clamp(
-            width,
+            window_size.width,
             surface_capabilities.minImageExtent.width,
             surface_capabilities.maxImageExtent.width);
         swapchain_extent.height = clamp(
-            height,
+            window_size.height,
             surface_capabilities.minImageExtent.height,
             surface_capabilities.maxImageExtent.height);
     }
@@ -487,7 +500,7 @@ create_swapchain_and_image_views :: () -> bool {
     for swapchain_images {
         image_view_create_info.image = it;
         VK_CHECK(vkCreateImageView(device, *image_view_create_info, null, *swapchain_image_views[it_index]));
-        log("Created swapchain_image_view #%: %", it_index, swapchain_image_views[it_index].*);
+        log("Created swapchain_image_view #%: %", it_index, swapchain_image_views[it_index]);
     }
 
     return true;
@@ -867,21 +880,27 @@ recreate_swapchain :: () -> bool {
     return true;
 }
 
+swapchain_is_wrong_size :: () -> bool {
+    result := window_size.width != xx swapchain_extent.width || window_size.height != xx swapchain_extent.height;
+    return result;
+}
+
 draw_frame :: (device: VkDevice) -> bool {
     // log("Frame %", frame_index);
 
     queue_frame_index := frame_index % MAX_QUEUED_FRAMES;
-    VK_CHECK(vkWaitForFences(device, 1, *frame_fences[queue_frame_index], VK_TRUE, U64_MAX));
-    VK_CHECK(vkResetFences(device, 1, *frame_fences[queue_frame_index]));
-    frame_index += 1;
-
     swapchain_image_semaphore_index := frame_index % swapchain_images.count;
-    swapchain_image_index: u32;
+    frame_index += 1;
+    
+    VK_CHECK(vkWaitForFences(device, 1, *frame_fences[queue_frame_index], VK_TRUE, U64_MAX));
 
+    swapchain_image_index: u32;
     result := vkAcquireNextImageKHR(device, swapchain, U64_MAX,
         image_available_semaphores[swapchain_image_semaphore_index], VK_NULL_HANDLE,
         *swapchain_image_index);
+
     if result == .ERROR_OUT_OF_DATE_KHR {
+        log("Recreating swapchain due to vkAcquireNextImageKHR result: %", result);
         recreated := recreate_swapchain();
         // present is not possible, even on success. wait until next frame.
         return recreated;
@@ -890,6 +909,12 @@ draw_frame :: (device: VkDevice) -> bool {
     } else {
         VK_CHECK(result, "vkAcquireNextImageKHR");
     }
+
+    // Wait to reset the fence until here in case the swapchain had to get recreated, which
+    // returns early preventing vkQueueSubmit from ever signaling the fence again. This seems
+    // incredibly unlikely with double-buffering (since we use multiple fences), but could maybe
+    // still happen in theory?
+    VK_CHECK(vkResetFences(device, 1, *frame_fences[queue_frame_index]));
 
     command_buffer := command_buffers[queue_frame_index];
 
@@ -987,12 +1012,19 @@ draw_frame :: (device: VkDevice) -> bool {
         pImageIndices      = *swapchain_image_index,
      // pResults           = *VkResult  // only useful when there's multiple swapchains
     };
-    // TODO: Handle failure more gracefully (fails on window resize)
     result = vkQueuePresentKHR(queue, *present_info);
+
+    wants_recreate := false;
     if result == .ERROR_OUT_OF_DATE_KHR || result == .SUBOPTIMAL_KHR {
-        if !recreate_swapchain() return false;
+        wants_recreate = true;
     } else {
         VK_CHECK(result, "vkQueuePresentKHR");
+    }
+
+    is_wrong_size := swapchain_is_wrong_size();
+    if wants_recreate || is_wrong_size {
+        log("Recreating swapchain due to vkQueuePresentKHR result: %, is_wrong_size: %", result, is_wrong_size);
+        if !recreate_swapchain() return false;
     }
 
     return true;
