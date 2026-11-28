@@ -7,35 +7,62 @@ PERF_REPORT :: false;               // print perf report in build output
 CODEX       :: false;               // generate a Codex program complexity export
 VERBOSE     :: false;               // log debug info during build (apparently options.verbose is not a thing that works, mailed this)
 
+COMPILE_SHADERS :: true;
+DISASM_SHADERS  :: true;
+
 #run,stallable build();
 
 build :: () {
     context.print_style.default_format_struct.use_long_form_if_more_than_this_many_members = -1;
     context.print_style.default_format_struct.use_newlines_if_long_form = true;
 
-    log("Compiling shaders...");
-    #import "Process";
-    working_directory := get_working_directory();
-    shader_source_path := tprint("%/bin/assets/shaders/shader.slang", working_directory);
-    slang_result := run_command(
-        "slangc",
-        shader_source_path,
-        "-target",
-        "spirv",
-        "-profile",
-        "spirv_1_0",
-        // "-emit-spirv-directly",
-        "-fvk-use-entrypoint-name",
-        "-entry",
-        "vertMain",
-        "-entry",
-        "fragMain",
-        "-o",
-        "bin/assets/shaders/shader.spv",
-        working_directory=working_directory
-    );
-    if slang_result.type != .EXITED || slang_result.exit_code != 0 {
-        exit(1);
+    #if COMPILE_SHADERS {
+        log("Compiling shaders...");
+        #import "Process";
+        working_directory := get_working_directory();
+        shader_source_path := tprint("%/bin/assets/shaders/shader.slang", working_directory);
+        shader_output_path := tprint("%/bin/assets/shaders/shader.spv", working_directory);
+        shader_disasm_path := tprint("%/bin/assets/shaders/shader.spvasm", working_directory);
+        slang_result, slang_output, slang_error := run_command(
+            "slangc",
+            shader_source_path,
+            "-target",
+            "spirv",
+            "-profile",
+            "spirv_1_3",
+            "-emit-spirv-directly",
+            "-fvk-use-entrypoint-name",
+            "-entry",
+            "vertMain",
+            "-entry",
+            "fragMain",
+            "-o",
+            shader_output_path,
+            working_directory=working_directory,
+            capture_and_return_output=true,
+        );
+        if slang_result.type != .EXITED || slang_result.exit_code != 0 {
+            exit(1);
+        }
+        if slang_output then log("stdout:\n%", slang_output);
+        if slang_error  then log("stderr:\n%", slang_error);
+
+        #if DISASM_SHADERS {
+            log("Disassembling shaders...");
+            spirv_dis_result, spirv_dis_output, spirv_dis_error := run_command(
+                "spirv-dis",
+                shader_output_path,
+                "-o",
+                shader_disasm_path,
+                working_directory=working_directory,
+                capture_and_return_output=true,
+            );
+            if spirv_dis_result.type != .EXITED || spirv_dis_result.exit_code != 0 {
+                log("[ERROR] Failed to disassemble shader, continuing build...");
+            }
+            if spirv_dis_output then log("stdout:\n%", spirv_dis_output);
+            if spirv_dis_error  then log("stderr:\n%", spirv_dis_error);
+        }
     }
 
     w := compiler_create_workspace("Target Program (via build.jai)");
