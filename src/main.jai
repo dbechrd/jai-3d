@@ -135,8 +135,24 @@ main :: () {
 
     context.lumberjack.log_source = "";
 
+    fps: float;
+    smooth_fps: float;
+    now: float64;
+    last_frame_start := seconds_since_init() - 1.0/60.0;
+
     quit := false;
     while !quit {
+        timer := seconds_since_init();
+        delta_time := timer - last_frame_start;
+        last_frame_start = timer;
+        now += delta_time;
+        fps = 1.0 / xx delta_time;
+        smooth_fps = smooth_fps * 0.99 + fps * 0.01;
+
+        // if frame_index % 100 == 0 {
+        //     log("frame: %, elapsed_ms: %, fps: %, smooth_fps: %", frame_index, delta_time * 1000, fps, smooth_fps);
+        // }
+
         update_window_events();
         resizes := get_window_resizes();
         for resizes if it.window == window {
