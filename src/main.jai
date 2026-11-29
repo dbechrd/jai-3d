@@ -64,6 +64,13 @@ graphics_pipeline: VkPipeline;
 
 framebuffers: [] VkFramebuffer;
 
+Vertex :: struct {
+    position: Vector3;
+    color: Vector4;
+};
+vertex_buffer: VkBuffer;
+vertex_buffer_memory: VkDeviceMemory;
+
 MAX_QUEUED_FRAMES :: 2;
 command_pool: VkCommandPool;
 command_buffers: [MAX_QUEUED_FRAMES] VkCommandBuffer;
@@ -119,6 +126,9 @@ main :: () {
 
     if !create_framebuffers() return;
     defer destroy_framebuffers();
+
+    if !create_vertex_buffer() return;
+    defer destroy_vertex_buffers();
 
     if !create_command_pool_and_barriers() return; 
     defer destroy_command_pool_and_barriers();
@@ -352,13 +362,9 @@ create_device :: () -> bool {
     for it_physical_device: physical_devices {
         queue_families := vkGetPhysicalDeviceQueueFamilyProperties(it_physical_device,, temp);
 
-        log("Physical device #% supports % queues families.", it_index, queue_families.count);
-
-        #if DEBUG {
-            log("Queue families:");
-            for queue_families {
-                log("    Queue family #%:\n%", it_index, it);
-            }
+        log("Physical device #% supports % queues families:", it_index, queue_families.count);
+        for queue_families {
+            log("  #%: queueCount = %, queueFlags = %", it_index, it.queueCount, it.queueFlags);
         }
 
         for queue_families {
@@ -368,10 +374,7 @@ create_device :: () -> bool {
             if !physical_device && present_supported && (it.queueFlags & .GRAPHICS_BIT) {
                 physical_device = it_physical_device;
                 queue_family_index = xx it_index;
-                log("Queue family #% supports present and graphics.", it_index);
-                if DEBUG {
-                    log("Queue family #%:\n%", it_index, it);
-                }
+                log("Queue family #% supports present and graphics. Let's use that.", it_index);
                 break it_physical_device;
             }
         }
@@ -617,12 +620,33 @@ create_graphics_pipeline :: () -> bool {
         frag_pipeline_shader_stage_create_info
     ];
 
+    vertex_input_binding_description := VkVertexInputBindingDescription.{
+        binding = 0,
+        stride = size_of(Vertex),
+        inputRate = .VERTEX,  // or INSTANCE, if buffer contains 1 element per instance (e.g. xform matrices)
+    };
+
+    vertex_input_attribute_descriptions := VkVertexInputAttributeDescription.[
+        .{
+            location = 0,
+            binding = 0,
+            format = .R32G32B32_SFLOAT,
+            offset = #run offset_of(Vertex, "position"),
+        },
+        .{
+            location = 1,
+            binding = 0,
+            format = .R32G32B32A32_SFLOAT,
+            offset = #run offset_of(Vertex, "color"),
+        },
+    ];
+
     // todo: for now, vertices are hard-coded in the shader
     pipeline_vertex_input_state_create_info := VkPipelineVertexInputStateCreateInfo.{
-        // vertexBindingDescriptionCount   =  u32,
-        // pVertexBindingDescriptions      = *VkVertexInputBindingDescription,
-        // vertexAttributeDescriptionCount =  u32,
-        // pVertexAttributeDescriptions    = *VkVertexInputAttributeDescription,
+        vertexBindingDescriptionCount   = 1, //vertex_input_binding_description.count,
+        pVertexBindingDescriptions      = *vertex_input_binding_description, //.data,
+        vertexAttributeDescriptionCount = vertex_input_attribute_descriptions.count,
+        pVertexAttributeDescriptions    = vertex_input_attribute_descriptions.data,
     };
 
     pipeline_input_assembly_state_create_info := VkPipelineInputAssemblyStateCreateInfo.{
@@ -807,6 +831,64 @@ destroy_framebuffers :: () {
     array_reset(*framebuffers);
 }
 
+find_memory_type :: (type_filter: u32, desired_properties: VkMemoryPropertyFlags) -> success: bool, memory_type_index: u32 = U32_MAX {
+    // todo: calling this every time is stupid, cache it
+    memory_properties: VkPhysicalDeviceMemoryProperties;
+    vkGetPhysicalDeviceMemoryProperties(physical_device, *memory_properties);
+
+    for 0..memory_properties.memoryTypeCount-1 {
+        if (type_filter & (1 << it)) && (memory_properties.memoryTypes[it].propertyFlags & desired_properties) == desired_properties {
+            return true, it;
+        }
+    }
+
+    log_error("Unable to find memory heap with desired properties: %", desired_properties);
+    return false;
+}
+
+create_vertex_buffer :: () -> bool {
+    vertices := Vertex.[
+        .{ position=.{ 0.0, -0.5, 1.0}, color=.{1.0, 0.0, 0.0, 1.0} },
+        .{ position=.{ 0.5,  0.5, 1.0}, color=.{0.0, 1.0, 0.0, 1.0} },
+        .{ position=.{-0.5,  0.5, 1.0}, color=.{0.0, 0.0, 1.0, 1.0} },
+    ];
+
+    buffer_create_info := VkBufferCreateInfo.{
+        size = size_of(type_of(vertices[0])) * vertices.count,
+        usage = .VERTEX_BUFFER_BIT,
+        sharingMode = .EXCLUSIVE,
+     // queueFamilyIndexCount = 0,
+     // pQueueFamilyIndices = *u32,
+    };
+    VK_CHECK(vkCreateBuffer(device, *buffer_create_info, null, *vertex_buffer));
+
+    memory_requirements: VkMemoryRequirements;
+    vkGetBufferMemoryRequirements(device, vertex_buffer, *memory_requirements);
+    
+    // NOTE: HOST_COHERENT_BIT maybe hurt performance, but we're going to replace this soon anyways.
+    memory_found, memory_type_index := find_memory_type(memory_requirements.memoryTypeBits, .HOST_VISIBLE_BIT | .HOST_COHERENT_BIT);
+    if !memory_found return false;
+
+    memory_alloc_info := VkMemoryAllocateInfo.{
+        allocationSize = memory_requirements.size,
+        memoryTypeIndex = memory_type_index,
+    };
+    VK_CHECK(vkAllocateMemory(device, *memory_alloc_info, null, *vertex_buffer_memory));
+    VK_CHECK(vkBindBufferMemory(device, vertex_buffer, vertex_buffer_memory, 0));
+
+    data: *void;
+    VK_CHECK(vkMapMemory(device, vertex_buffer_memory, 0, buffer_create_info.size, 0, *data));
+    memcpy(data, vertices.data, xx buffer_create_info.size);
+    vkUnmapMemory(device, vertex_buffer_memory);
+
+    return true;
+}
+
+destroy_vertex_buffers :: () {
+    vkDestroyBuffer(device, vertex_buffer, null);
+    vkFreeMemory(device, vertex_buffer_memory, null);
+}
+
 create_command_pool_and_barriers :: () -> bool {
     command_pool_create_info := VkCommandPoolCreateInfo.{
         flags            = .RESET_COMMAND_BUFFER_BIT,  // causes vkBeginCommandBuffer to implicitly reset the buffer (vkResetCommandBuffer)
@@ -987,6 +1069,8 @@ draw_frame :: (device: VkDevice) -> bool {
     scissor := VkRect2D.{ extent=swapchain_extent };
     vkCmdSetScissor(command_buffer, 0, 1, *scissor);
 
+    vkCmdBindVertexBuffers(command_buffer, 0, 1, *vertex_buffer, VkDeviceSize.[xx 0].data);
+
     vkCmdDraw(command_buffer, 3, 1, 0, 0);
 
     vkCmdEndRenderPass(command_buffer);
@@ -1028,4 +1112,13 @@ draw_frame :: (device: VkDevice) -> bool {
     }
 
     return true;
+}
+
+offset_of :: ($T: Type, $member: string) -> int {
+    for type_info(T).members {
+        if it.name == member return it.offset_in_bytes;
+    }
+
+    assert(false, "Type '%' does not have member '%'", T, member);
+    return -1;
 }

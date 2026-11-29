@@ -41,11 +41,11 @@ build :: () {
             working_directory=working_directory,
             capture_and_return_output=true,
         );
-        if slang_result.type != .EXITED || slang_result.exit_code != 0 {
-            exit(1);
-        }
         if slang_output then log("stdout:\n%", slang_output);
         if slang_error  then log("stderr:\n%", slang_error);
+        if slang_result.type != .EXITED || slang_result.exit_code != 0 {
+            compiler_report("failed to compile shaders");
+        }
 
         #if DISASM_SHADERS {
             log("Disassembling shaders...");
@@ -57,11 +57,11 @@ build :: () {
                 working_directory=working_directory,
                 capture_and_return_output=true,
             );
-            if spirv_dis_result.type != .EXITED || spirv_dis_result.exit_code != 0 {
-                log("[ERROR] Failed to disassemble shader, continuing build...");
-            }
             if spirv_dis_output then log("stdout:\n%", spirv_dis_output);
             if spirv_dis_error  then log("stderr:\n%", spirv_dis_error);
+            if spirv_dis_result.type != .EXITED || spirv_dis_result.exit_code != 0 {
+                compiler_report("failed to compile shaders", mode=.WARNING);
+            }
         }
     }
 
