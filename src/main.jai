@@ -74,6 +74,8 @@ Vertex :: struct {
 };
 vertex_buffer: VkBuffer;
 vertex_buffer_memory: VkDeviceMemory;
+index_buffer: VkBuffer;
+index_buffer_memory: VkDeviceMemory;
 
 MAX_QUEUED_FRAMES :: 2;
 command_pool: VkCommandPool;
@@ -131,11 +133,22 @@ main :: () {
     if !create_framebuffers() return;
     defer destroy_framebuffers();
 
-    if !create_vertex_buffer() return;
-    defer destroy_vertex_buffers();
-
     if !create_command_pool_and_barriers() return; 
     defer destroy_command_pool_and_barriers();
+
+    if !create_vertex_buffer() return;
+    defer destroy_vertex_buffer();
+
+    if !create_index_buffer() return;
+    defer destroy_index_buffer();
+
+    // Last defer, we want this to happen before any other cleanup
+    defer {
+        result := vkDeviceWaitIdle(device);
+        if result != .SUCCESS {
+            log_warning("Device wait idle failed: %. Will try to destroy resources anyway.", result);
+        }
+    }
 
     context.lumberjack.log_source = "";
 
@@ -185,7 +198,7 @@ main :: () {
     }
 }
 
-VK_CHECK :: (result: VkResult, desc := "", loc := #caller_location, call := #caller_code) #expand {
+VK_CHECK :: (result: VkResult, desc := "", $skip_return := false, loc := #caller_location, call := #caller_code) #expand {
     if result != .SUCCESS {
         // Negative errors in Vulkan are generally non-recoverable.
         // Positive results are status codes (e.g. NOT_READY, TIMEOUT, INCOMPLETE) and should be handled by the application.
@@ -201,7 +214,9 @@ VK_CHECK :: (result: VkResult, desc := "", loc := #caller_location, call := #cal
         if desc then print_to_builder(*builder, " // %", desc);
         message := builder_to_string(*builder);
         log_error(message, loc=loc);
-        `return false;
+        #if !skip_return {
+            `return false;
+        }
     }
 }
 
@@ -753,7 +768,7 @@ create_graphics_pipeline :: () -> bool {
                 pDynamicStates = VkDynamicState.[
                     .VIEWPORT,
                     .SCISSOR,
-                    //.BLEND_CONSTANTS,  // update count if enabling this
+                    //.BLEND_CONSTANTS,
                 ].data,
                 //--------------------------------------------
                 dynamicStateCount = 2,  // ^MUST MATCH ARRAY^
@@ -810,72 +825,6 @@ destroy_framebuffers :: () {
     array_reset(*framebuffers);
 }
 
-find_memory_type :: (type_filter: u32, desired_properties: VkMemoryPropertyFlags, loc := #caller_location) -> success: bool, memory_type_index: u32 = U32_MAX {
-    // todo: calling this every time is stupid, cache it
-    memory_properties: VkPhysicalDeviceMemoryProperties;
-    vkGetPhysicalDeviceMemoryProperties(physical_device, *memory_properties);
-
-    for 0..memory_properties.memoryTypeCount-1 {
-        if (type_filter & (1 << it)) && (memory_properties.memoryTypes[it].propertyFlags & desired_properties) == desired_properties {
-            return true, it;
-        }
-    }
-
-    log_error("Unable to find memory heap with desired properties: %", desired_properties, loc=loc);
-    return false;
-}
-
-create_buffer :: (size: s64, usage: VkBufferUsageFlags, properties: VkMemoryPropertyFlags, buffer: *VkBuffer, buffer_memory: *VkDeviceMemory, loc := #caller_location) -> bool {
-    buffer_create_info := VkBufferCreateInfo.{
-        size = xx size,
-        usage = usage,
-        sharingMode = .EXCLUSIVE,
-     // queueFamilyIndexCount = 0,
-     // pQueueFamilyIndices = *u32,
-    };
-    VK_CHECK(vkCreateBuffer(device, *buffer_create_info, null, *vertex_buffer), loc=loc);
-
-    memory_requirements: VkMemoryRequirements;
-    vkGetBufferMemoryRequirements(device, vertex_buffer, *memory_requirements);
-    
-    // NOTE: HOST_COHERENT_BIT maybe hurt performance, but we're going to replace this soon anyways.
-    memory_found, memory_type_index := find_memory_type(memory_requirements.memoryTypeBits, properties, loc=loc);
-    if !memory_found return false;
-
-    memory_alloc_info := VkMemoryAllocateInfo.{
-        allocationSize = memory_requirements.size,
-        memoryTypeIndex = memory_type_index,
-    };
-    VK_CHECK(vkAllocateMemory(device, *memory_alloc_info, null, *vertex_buffer_memory), loc=loc);
-    VK_CHECK(vkBindBufferMemory(device, vertex_buffer, vertex_buffer_memory, 0), loc=loc);
-
-    return true;
-}
-
-create_vertex_buffer :: () -> bool {
-    vertices := Vertex.[
-        .{ position=.{ 0.0, -0.5, 1.0}, color=.{1.0, 0.0, 0.0, 1.0} },
-        .{ position=.{ 0.5,  0.5, 1.0}, color=.{0.0, 1.0, 0.0, 1.0} },
-        .{ position=.{-0.5,  0.5, 1.0}, color=.{0.0, 0.0, 1.0, 1.0} },
-    ];
-    buffer_size := size_of(type_of(vertices[0])) * vertices.count;
-
-    if !create_buffer(xx buffer_size, .VERTEX_BUFFER_BIT, .HOST_VISIBLE_BIT | .HOST_COHERENT_BIT,
-        *vertex_buffer, *vertex_buffer_memory) return false;
-
-    data: *void;
-    VK_CHECK(vkMapMemory(device, vertex_buffer_memory, 0, xx buffer_size, 0, *data));
-    memcpy(data, vertices.data, buffer_size);
-    vkUnmapMemory(device, vertex_buffer_memory);
-
-    return true;
-}
-
-destroy_vertex_buffers :: () {
-    vkDestroyBuffer(device, vertex_buffer, null);
-    vkFreeMemory(device, vertex_buffer_memory, null);
-}
-
 create_command_pool_and_barriers :: () -> bool {
     command_pool_create_info := VkCommandPoolCreateInfo.{
         flags            = .RESET_COMMAND_BUFFER_BIT,  // causes vkBeginCommandBuffer to implicitly reset the buffer (vkResetCommandBuffer)
@@ -913,11 +862,6 @@ create_command_pool_and_barriers :: () -> bool {
 }
 
 destroy_command_pool_and_barriers :: () {
-    result := vkDeviceWaitIdle(device);
-    if result != .SUCCESS {
-        log_warning("Device wait idle failed: %. Will try to destroy command pool and barriers anyway.", result);
-    }
-
     for * frame_fences {
         vkDestroyFence(device, it.*, null);
         it.* = null;
@@ -935,6 +879,159 @@ destroy_command_pool_and_barriers :: () {
 
     vkDestroyCommandPool(device, command_pool, null);
     command_pool = null;
+}
+
+find_memory_type :: (type_filter: u32, desired_properties: VkMemoryPropertyFlags, loc := #caller_location) -> success: bool, memory_type_index: u32 = U32_MAX {
+    // todo: calling this every time is stupid, cache it
+    memory_properties: VkPhysicalDeviceMemoryProperties;
+    vkGetPhysicalDeviceMemoryProperties(physical_device, *memory_properties);
+
+    for 0..memory_properties.memoryTypeCount-1 {
+        if (type_filter & (1 << it)) && (memory_properties.memoryTypes[it].propertyFlags & desired_properties) == desired_properties {
+            return true, it;
+        }
+    }
+
+    log_error("Unable to find memory heap with desired properties: %", desired_properties, loc=loc);
+    return false;
+}
+
+// NOTE: If returns false, caller is responsible for ensuring buffer/buffer_memory are freed
+create_buffer :: (size: s64, usage: VkBufferUsageFlags, properties: VkMemoryPropertyFlags, buffer: *VkBuffer, buffer_memory: *VkDeviceMemory, loc := #caller_location) -> bool {
+    buffer_create_info := VkBufferCreateInfo.{
+        size = xx size,
+        usage = usage,
+        sharingMode = .EXCLUSIVE,
+     // queueFamilyIndexCount = 0,
+     // pQueueFamilyIndices = *u32,
+    };
+    VK_CHECK(vkCreateBuffer(device, *buffer_create_info, null, buffer), loc=loc);
+
+    memory_requirements: VkMemoryRequirements;
+    vkGetBufferMemoryRequirements(device, buffer.*, *memory_requirements);
+    
+    // NOTE: HOST_COHERENT_BIT maybe hurt performance, but we're going to replace this soon anyways.
+    memory_found, memory_type_index := find_memory_type(memory_requirements.memoryTypeBits, properties, loc=loc);
+    if !memory_found return false;
+
+    memory_alloc_info := VkMemoryAllocateInfo.{
+        allocationSize = memory_requirements.size,
+        memoryTypeIndex = memory_type_index,
+    };
+    VK_CHECK(vkAllocateMemory(device, *memory_alloc_info, null, buffer_memory));
+    VK_CHECK(vkBindBufferMemory(device, buffer.*, buffer_memory.*, 0), loc=loc);
+
+    return true;
+}
+
+copy_buffer :: (src: VkBuffer, dst: VkBuffer, size: s64) -> bool {
+    command_buffer_allocate_info := VkCommandBufferAllocateInfo.{
+        level = .PRIMARY,
+        commandPool = command_pool,  // TODO: make a separate transient command pool for stuff like this?
+        commandBufferCount = 1,
+    };
+
+    copy_command_buffer: VkCommandBuffer;
+    VK_CHECK(vkAllocateCommandBuffers(device, *command_buffer_allocate_info, *copy_command_buffer));
+    defer vkFreeCommandBuffers(device, command_pool, 1, *copy_command_buffer);
+
+    command_buffer_begin_info := VkCommandBufferBeginInfo.{
+        flags = .ONE_TIME_SUBMIT_BIT,
+    };
+    VK_CHECK(vkBeginCommandBuffer(copy_command_buffer, *command_buffer_begin_info));
+
+    copy_region := VkBufferCopy.{
+        srcOffset = 0,
+        dstOffset = 0,
+        size = xx size,
+    };
+    vkCmdCopyBuffer(copy_command_buffer, src, dst, 1, *copy_region);
+
+    VK_CHECK(vkEndCommandBuffer(copy_command_buffer));
+
+    submit_info := VkSubmitInfo.{
+        commandBufferCount = 1,
+        pCommandBuffers = *copy_command_buffer,
+    };
+    VK_CHECK(vkQueueSubmit(queue, 1, *submit_info, null));
+
+    // todo: do other work while this is happening, wait for it later when it's probably already done
+    VK_CHECK(vkQueueWaitIdle(queue));
+
+    return true;
+}
+
+create_vertex_buffer :: () -> bool {
+    vertices := Vertex.[
+        .{ position=.{-0.5, -0.5, 1.0}, color=.{1.0, 0.0, 0.0, 1.0} },
+        .{ position=.{ 0.5, -0.5, 1.0}, color=.{0.0, 1.0, 0.0, 1.0} },
+        .{ position=.{ 0.5,  0.5, 1.0}, color=.{0.0, 0.0, 1.0, 1.0} },
+        .{ position=.{-0.5,  0.5, 1.0}, color=.{1.0, 1.0, 1.0, 1.0} },
+    ];
+    buffer_size := size_of(type_of(vertices[0])) * vertices.count;
+
+    staging_buffer: VkBuffer;
+    staging_buffer_memory: VkDeviceMemory;
+    defer vkDestroyBuffer(device, staging_buffer, null);
+    defer vkFreeMemory(device, staging_buffer_memory, null);
+    if !create_buffer(buffer_size,
+            .TRANSFER_SRC_BIT,
+            .HOST_VISIBLE_BIT | .HOST_COHERENT_BIT, *staging_buffer, *staging_buffer_memory)
+        return false;
+
+    data: *void;
+    VK_CHECK(vkMapMemory(device, staging_buffer_memory, 0, xx buffer_size, 0, *data));
+    memcpy(data, vertices.data, buffer_size);
+    vkUnmapMemory(device, staging_buffer_memory);
+
+    if !create_buffer(xx buffer_size,
+            .TRANSFER_DST_BIT | .VERTEX_BUFFER_BIT,
+            .DEVICE_LOCAL_BIT, *vertex_buffer, *vertex_buffer_memory)
+        return false;
+
+    if !copy_buffer(staging_buffer, vertex_buffer, buffer_size)
+        return false;
+
+    return true;
+}
+
+destroy_vertex_buffer :: () {
+    vkDestroyBuffer(device, vertex_buffer, null);
+    vkFreeMemory(device, vertex_buffer_memory, null);
+}
+
+create_index_buffer :: () -> bool {
+    indices := u16.[ 0, 1, 2, 2, 3, 0 ];
+    buffer_size := size_of(type_of(indices[0])) * indices.count;
+
+    staging_buffer: VkBuffer;
+    staging_buffer_memory: VkDeviceMemory;
+    defer vkDestroyBuffer(device, staging_buffer, null);
+    defer vkFreeMemory(device, staging_buffer_memory, null);
+    if !create_buffer(buffer_size,
+            .TRANSFER_SRC_BIT,
+            .HOST_VISIBLE_BIT | .HOST_COHERENT_BIT, *staging_buffer, *staging_buffer_memory)
+        return false;
+
+    data: *void;
+    VK_CHECK(vkMapMemory(device, staging_buffer_memory, 0, xx buffer_size, 0, *data));
+    memcpy(data, indices.data, buffer_size);
+    vkUnmapMemory(device, staging_buffer_memory);
+
+    if !create_buffer(xx buffer_size,
+            .TRANSFER_DST_BIT | .INDEX_BUFFER_BIT,
+            .DEVICE_LOCAL_BIT, *index_buffer, *index_buffer_memory)
+        return false;
+
+    if !copy_buffer(staging_buffer, index_buffer, buffer_size)
+        return false;
+
+    return true;
+}
+
+destroy_index_buffer :: () {
+    vkDestroyBuffer(device, index_buffer, null);
+    vkFreeMemory(device, index_buffer_memory, null);
 }
 
 recreate_swapchain :: () -> bool {
@@ -1040,26 +1137,27 @@ draw_frame :: (device: VkDevice) -> bool {
         pClearValues = *clear_value,
     };
     vkCmdBeginRenderPass(command_buffer, *render_pass_begin_info, .INLINE);
+    {
+        vkCmdBindPipeline(command_buffer, .GRAPHICS, graphics_pipeline);
 
-    vkCmdBindPipeline(command_buffer, .GRAPHICS, graphics_pipeline);
+        viewport := VkViewport.{
+            x        = 0.0,
+            y        = 0.0,
+            width    = xx swapchain_extent.width,
+            height   = xx swapchain_extent.height,
+            minDepth = 0.0,
+            maxDepth = 1.0,
+        };
+        vkCmdSetViewport(command_buffer, 0, 1, *viewport);
 
-    viewport := VkViewport.{
-        x        = 0.0,
-        y        = 0.0,
-        width    = xx swapchain_extent.width,
-        height   = xx swapchain_extent.height,
-        minDepth = 0.0,
-        maxDepth = 1.0,
-    };
-    vkCmdSetViewport(command_buffer, 0, 1, *viewport);
+        scissor := VkRect2D.{ extent=swapchain_extent };
+        vkCmdSetScissor(command_buffer, 0, 1, *scissor);
 
-    scissor := VkRect2D.{ extent=swapchain_extent };
-    vkCmdSetScissor(command_buffer, 0, 1, *scissor);
-
-    vkCmdBindVertexBuffers(command_buffer, 0, 1, *vertex_buffer, VkDeviceSize.[xx 0].data);
-
-    vkCmdDraw(command_buffer, 3, 1, 0, 0);
-
+        vkCmdBindVertexBuffers(command_buffer, 0, 1, *vertex_buffer, VkDeviceSize.[xx 0].data);
+        vkCmdBindIndexBuffer(command_buffer, index_buffer, 0, .UINT16);
+        // vkCmdDraw(command_buffer, 3, 1, 0, 0);
+        vkCmdDrawIndexed(command_buffer, 6, 1, 0, 0, 0);
+    }
     vkCmdEndRenderPass(command_buffer);
 
     VK_CHECK(vkEndCommandBuffer(command_buffer));
