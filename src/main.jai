@@ -33,6 +33,10 @@
 #import "Input";
 #if OS ==.WINDOWS {
     #import "Windows";
+    #run {
+        WR :: #import "Windows_Resources";
+        WR.disable_runtime_console();
+    }
 }
 
 #import "Print_Vars";
@@ -616,139 +620,7 @@ create_graphics_pipeline :: () -> bool {
     success, shader_module := create_shader_module("assets/shaders/shader.spv");
     if !success return false;
     defer vkDestroyShaderModule(device, shader_module, null);
-
-    vert_pipeline_shader_stage_create_info := VkPipelineShaderStageCreateInfo.{
-        stage  = .VERTEX_BIT,
-        module = shader_module,
-        pName  = "vertMain",
-     // pSpecializationInfo = *specialization_info,  // for specifying shader constants; not used here
-    };
-
-    frag_pipeline_shader_stage_create_info := VkPipelineShaderStageCreateInfo.{
-        stage  = .FRAGMENT_BIT,
-        module = shader_module,
-        pName  = "fragMain",
-     // pSpecializationInfo = *specialization_info,  // for specifying shader constants; not used here
-    };
-
-    pipeline_shader_stages := VkPipelineShaderStageCreateInfo.[
-        vert_pipeline_shader_stage_create_info,
-        frag_pipeline_shader_stage_create_info
-    ];
-
-    vertex_input_binding_description := VkVertexInputBindingDescription.{
-        binding = 0,
-        stride = size_of(Vertex),
-        inputRate = .VERTEX,  // or INSTANCE, if buffer contains 1 element per instance (e.g. xform matrices)
-    };
-
-    vertex_input_attribute_descriptions := VkVertexInputAttributeDescription.[
-        .{
-            location = 0,
-            binding = 0,
-            format = .R32G32B32_SFLOAT,
-            offset = #run offset_of(Vertex, "position"),
-        },
-        .{
-            location = 1,
-            binding = 0,
-            format = .R32G32B32A32_SFLOAT,
-            offset = #run offset_of(Vertex, "color"),
-        },
-    ];
-
-    // todo: for now, vertices are hard-coded in the shader
-    pipeline_vertex_input_state_create_info := VkPipelineVertexInputStateCreateInfo.{
-        vertexBindingDescriptionCount   = 1, //vertex_input_binding_description.count,
-        pVertexBindingDescriptions      = *vertex_input_binding_description, //.data,
-        vertexAttributeDescriptionCount = vertex_input_attribute_descriptions.count,
-        pVertexAttributeDescriptions    = vertex_input_attribute_descriptions.data,
-    };
-
-    pipeline_input_assembly_state_create_info := VkPipelineInputAssemblyStateCreateInfo.{
-        topology = .TRIANGLE_LIST,
-        // primitiveRestartEnable = VK_FALSE  // only relevant for strips
-    };
     
-    // not used for anything, but required to be non-null
-    pipeline_tessellation_state_create_info := VkPipelineTessellationStateCreateInfo.{
-        // patchControlPoints = 0,
-    };
-    
-    // note: we're using dynamic viewport/scissor
-    pipeline_viewport_state_create_info := VkPipelineViewportStateCreateInfo.{
-        viewportCount = 1, //viewports.count,
-     // pViewports = viewports.data,
-        scissorCount = 1, //scissors.count,
-     // pScissors = scissors.data,
-    };
-    
-    pipeline_rasterization_state_create_info := VkPipelineRasterizationStateCreateInfo.{
-     // depthClampEnable        = VK_FALSE,    // "useful for shadow maps"? clamps fragments to near/far range rather than discarding
-     // rasterizerDiscardEnable = VK_FALSE,    // prevents fragments from rendering, useful for compute-only operations (particle systems?)
-        polygonMode             = .FILL,       // .LINE for wireframe, but making this dynamic requires an extension. try using a barycentric wireframe shader instead. could be cool.
-        cullMode                = .BACK_BIT,   // .NONE for debugging, culls backfaces
-        frontFace               = .CLOCKWISE,  // .COUNTER_CLOCKWISE, a silly OpenGL decision
-     // depthBiasEnable         = VK_FALSE,    // shadow maps
-     // depthBiasConstantFactor = 0.001,       // shadow maps
-     // depthBiasClamp          = 0,           // shadow maps, dunno what value
-     // depthBiasSlopeFactor    = 0,           // shadow maps, dunno what value
-        lineWidth               = 1.0,         // > 1.0 requires wideLines GPU feature
-    };
-    
-    // todo: requires enabling a physical device feature, disabled for now
-    pipeline_multisample_state_create_info := VkPipelineMultisampleStateCreateInfo.{
-        rasterizationSamples  = ._1_BIT,
-        sampleShadingEnable   = VK_FALSE,
-     // minSampleShading      = 1.0,
-     // pSampleMask           = VkSampleMask,
-     // alphaToCoverageEnable = VkBool32,
-     // alphaToOneEnable      = VkBool32,
-    };
-    
-    // todo: configure depth-testing and depth buffers
-    pipeline_depth_stencil_state_create_info := VkPipelineDepthStencilStateCreateInfo.{
-        //depthTestEnable       = VkBool32,
-        //depthWriteEnable      = VkBool32,
-        //depthCompareOp        = VkCompareOp,
-        //depthBoundsTestEnable = VkBool32,
-        //stencilTestEnable     = VkBool32,
-        //front                 = VkStencilOpState,
-        //back                  = VkStencilOpState,
-        //minDepthBounds        = float,
-        //maxDepthBounds        = float,
-    };
-    
-    // Blend algorithm pseudocode (when enabled):
-    //
-    // finalColor.rgb = (srcColorBlendFactor * newColor.rgb) <colorBlendOp> (dstColorBlendFactor * oldColor.rgb);
-    // finalColor.a = (srcAlphaBlendFactor * newColor.a) <alphaBlendOp> (dstAlphaBlendFactor * oldColor.a);
-    // finalColor = finalColor & colorWriteMask;
-    //
-    pipeline_color_blend_attachment_state := VkPipelineColorBlendAttachmentState.{
-        blendEnable         = VK_TRUE,
-        srcColorBlendFactor = .SRC_ALPHA,
-        dstColorBlendFactor = .ONE_MINUS_SRC_ALPHA,
-        colorBlendOp        = .ADD,
-        srcAlphaBlendFactor = .ONE,
-        dstAlphaBlendFactor = .ZERO,
-        alphaBlendOp        = .ADD,
-        colorWriteMask      = .R_BIT | .G_BIT | .B_BIT | .A_BIT,
-    };
-    pipeline_color_blend_state_create_info := VkPipelineColorBlendStateCreateInfo.{
-        // logicOpEnable   = VK_FALSE,  // bitwise blending, for weird use-cases like inverted-color selection rectangles for non real-time applications
-        // logicOp         = .XOR,    // not used
-        attachmentCount = 1,
-        pAttachments    = *pipeline_color_blend_attachment_state,
-        //blendConstants  = [4] float,  // the CONSTANT blend color (when BlendFactor has CONSTANT in it), akin to glBlendColor(). not used.
-    };
-
-    dynamic_states := VkDynamicState.[ .VIEWPORT, .SCISSOR, ]; //.BLEND_CONSTANTS ];
-    pipeline_dynamic_state_create_info := VkPipelineDynamicStateCreateInfo.{
-        dynamicStateCount = dynamic_states.count,
-        pDynamicStates = dynamic_states.data,
-    };
-
     // // Random code I wrote, not used yet:
     //
     // descriptor_set_layout_bindings := VkDescriptorSetLayoutBinding.[
@@ -784,23 +656,114 @@ create_graphics_pipeline :: () -> bool {
     VK_CHECK(vkCreatePipelineLayout(device, *pipeline_layout_create_info, null, *pipeline_layout));
 
     graphics_pipeline_create_info := VkGraphicsPipelineCreateInfo.{
-        // flags               =  VkPipelineCreateFlags,
-        stageCount          = pipeline_shader_stages.count,
-        pStages             = pipeline_shader_stages.data,
-        pVertexInputState   = *pipeline_vertex_input_state_create_info,
-        pInputAssemblyState = *pipeline_input_assembly_state_create_info,
-        pTessellationState  = *pipeline_tessellation_state_create_info,
-        pViewportState      = *pipeline_viewport_state_create_info,
-        pRasterizationState = *pipeline_rasterization_state_create_info,
-        pMultisampleState   = *pipeline_multisample_state_create_info,
-        pDepthStencilState  = *pipeline_depth_stencil_state_create_info,
-        pColorBlendState    = *pipeline_color_blend_state_create_info,
-        pDynamicState       = *pipeline_dynamic_state_create_info,
-        layout              = pipeline_layout,
-        renderPass          = render_pass,
-        subpass             = 0,
-        // basePipelineHandle  =  VkPipeline, 
-        // basePipelineIndex   =  s32,
+        pStages = VkPipelineShaderStageCreateInfo.[
+            .{
+                stage  = .VERTEX_BIT,
+                module = shader_module,
+                pName  = "vertMain",
+                // pSpecializationInfo  // for shader constants; not used
+            }, .{
+                stage  = .FRAGMENT_BIT,
+                module = shader_module,
+                pName  = "fragMain",
+            }].data,
+            //-------------------------------------
+            stageCount = 2,  // ^MUST MATCH ARRAY^
+            //-------------------------------------
+        pVertexInputState = VkPipelineVertexInputStateCreateInfo.[
+            .{
+                pVertexBindingDescriptions = VkVertexInputBindingDescription.[
+                    .{
+                        binding = 0,
+                        stride = size_of(Vertex),
+                        inputRate = .VERTEX,  // or INSTANCE, if buffer contains 1 element per instance (e.g. xform matrices)
+                    }].data,
+                    //--------------------------------------------------------
+                    vertexBindingDescriptionCount = 1,  // ^MUST MATCH ARRAY^
+                    //--------------------------------------------------------
+                pVertexAttributeDescriptions = VkVertexInputAttributeDescription.[
+                    .{
+                        location = 0,
+                        binding = 0,
+                        format = .R32G32B32_SFLOAT,
+                        offset = #run offset_of(Vertex, "position"),
+                    }, .{
+                        location = 1,
+                        binding = 0,
+                        format = .R32G32B32A32_SFLOAT,
+                        offset = #run offset_of(Vertex, "color"),
+                    }].data,
+                    //----------------------------------------------------------
+                    vertexAttributeDescriptionCount = 2,  // ^MUST MATCH ARRAY^
+                    //----------------------------------------------------------
+            }].data,
+        pInputAssemblyState = VkPipelineInputAssemblyStateCreateInfo.[
+            .{
+                topology = .TRIANGLE_LIST,
+            }].data,
+        pTessellationState = null,
+        pViewportState = VkPipelineViewportStateCreateInfo.[
+            // note: we're using dynamic viewport/scissor, so no data is passed here
+            .{
+                viewportCount = 1,
+                scissorCount = 1,
+            }].data,
+        pRasterizationState = VkPipelineRasterizationStateCreateInfo.[
+            // note: for shadow maps: depthClampEnable, depthBias*
+            .{
+                polygonMode = .FILL,       // .LINE for wireframe, but making this dynamic requires an extension. try using a barycentric wireframe shader instead. could be cool.
+                cullMode    = .BACK_BIT,   // .NONE for debugging, culls backfaces
+                frontFace   = .CLOCKWISE,  // .COUNTER_CLOCKWISE, a silly OpenGL decision
+                lineWidth   = 1.0,         // > 1.0 requires wideLines GPU feature
+            }].data,
+        pMultisampleState = VkPipelineMultisampleStateCreateInfo.[
+            // todo: requires enabling a physical device feature, disabled for now
+            .{
+                rasterizationSamples  = ._1_BIT,
+                // sampleShadingEnable   = VK_FALSE,
+            }].data,
+        pDepthStencilState = VkPipelineDepthStencilStateCreateInfo.[
+            // todo: configure depth-testing and depth buffers
+            .{
+                //depthTestEnable       = VkBool32,
+            }].data,
+        pColorBlendState = VkPipelineColorBlendStateCreateInfo.[
+            .{
+                pAttachments = VkPipelineColorBlendAttachmentState.[
+                    // finalColor.rgb = (srcColorBlendFactor * newColor.rgb) <colorBlendOp> (dstColorBlendFactor * oldColor.rgb);
+                    // finalColor.a   = (srcAlphaBlendFactor * newColor.a  ) <alphaBlendOp> (dstAlphaBlendFactor * oldColor.a  );
+                    // finalColor     = finalColor & colorWriteMask;
+                    .{
+                        blendEnable         = VK_TRUE,
+                        srcColorBlendFactor = .SRC_ALPHA,
+                        dstColorBlendFactor = .ONE_MINUS_SRC_ALPHA,
+                        colorBlendOp        = .ADD,
+                        srcAlphaBlendFactor = .ONE,
+                        dstAlphaBlendFactor = .ZERO,
+                        alphaBlendOp        = .ADD,
+                        colorWriteMask      = .R_BIT | .G_BIT | .B_BIT | .A_BIT,
+                    }].data,
+                    //------------------------------------------
+                    attachmentCount = 1,  // ^MUST MATCH ARRAY^
+                    //------------------------------------------
+                //blendConstants = [4] float,  // the CONSTANT blend color (when BlendFactor has CONSTANT in it), akin to glBlendColor(). not used.
+            }].data,
+        pDynamicState = VkPipelineDynamicStateCreateInfo.[
+            .{
+                pDynamicStates = VkDynamicState.[
+                    .VIEWPORT,
+                    .SCISSOR,
+                    //.BLEND_CONSTANTS,  // update count if enabling this
+                ].data,
+                //--------------------------------------------
+                dynamicStateCount = 2,  // ^MUST MATCH ARRAY^
+                //--------------------------------------------
+            }].data,
+        layout = pipeline_layout,
+        renderPass = render_pass,
+        subpass = 0,
+        // basePipelineHandle = VkPipeline, 
+        // basePipelineIndex  = s32,
         // pNext = *PipelineRenderingCreateInfo,  // for dynamic rendering, we would do this
     };
 
@@ -847,7 +810,7 @@ destroy_framebuffers :: () {
     array_reset(*framebuffers);
 }
 
-find_memory_type :: (type_filter: u32, desired_properties: VkMemoryPropertyFlags) -> success: bool, memory_type_index: u32 = U32_MAX {
+find_memory_type :: (type_filter: u32, desired_properties: VkMemoryPropertyFlags, loc := #caller_location) -> success: bool, memory_type_index: u32 = U32_MAX {
     // todo: calling this every time is stupid, cache it
     memory_properties: VkPhysicalDeviceMemoryProperties;
     vkGetPhysicalDeviceMemoryProperties(physical_device, *memory_properties);
@@ -858,8 +821,35 @@ find_memory_type :: (type_filter: u32, desired_properties: VkMemoryPropertyFlags
         }
     }
 
-    log_error("Unable to find memory heap with desired properties: %", desired_properties);
+    log_error("Unable to find memory heap with desired properties: %", desired_properties, loc=loc);
     return false;
+}
+
+create_buffer :: (size: s64, usage: VkBufferUsageFlags, properties: VkMemoryPropertyFlags, buffer: *VkBuffer, buffer_memory: *VkDeviceMemory, loc := #caller_location) -> bool {
+    buffer_create_info := VkBufferCreateInfo.{
+        size = xx size,
+        usage = usage,
+        sharingMode = .EXCLUSIVE,
+     // queueFamilyIndexCount = 0,
+     // pQueueFamilyIndices = *u32,
+    };
+    VK_CHECK(vkCreateBuffer(device, *buffer_create_info, null, *vertex_buffer), loc=loc);
+
+    memory_requirements: VkMemoryRequirements;
+    vkGetBufferMemoryRequirements(device, vertex_buffer, *memory_requirements);
+    
+    // NOTE: HOST_COHERENT_BIT maybe hurt performance, but we're going to replace this soon anyways.
+    memory_found, memory_type_index := find_memory_type(memory_requirements.memoryTypeBits, properties, loc=loc);
+    if !memory_found return false;
+
+    memory_alloc_info := VkMemoryAllocateInfo.{
+        allocationSize = memory_requirements.size,
+        memoryTypeIndex = memory_type_index,
+    };
+    VK_CHECK(vkAllocateMemory(device, *memory_alloc_info, null, *vertex_buffer_memory), loc=loc);
+    VK_CHECK(vkBindBufferMemory(device, vertex_buffer, vertex_buffer_memory, 0), loc=loc);
+
+    return true;
 }
 
 create_vertex_buffer :: () -> bool {
@@ -868,33 +858,14 @@ create_vertex_buffer :: () -> bool {
         .{ position=.{ 0.5,  0.5, 1.0}, color=.{0.0, 1.0, 0.0, 1.0} },
         .{ position=.{-0.5,  0.5, 1.0}, color=.{0.0, 0.0, 1.0, 1.0} },
     ];
+    buffer_size := size_of(type_of(vertices[0])) * vertices.count;
 
-    buffer_create_info := VkBufferCreateInfo.{
-        size = size_of(type_of(vertices[0])) * vertices.count,
-        usage = .VERTEX_BUFFER_BIT,
-        sharingMode = .EXCLUSIVE,
-     // queueFamilyIndexCount = 0,
-     // pQueueFamilyIndices = *u32,
-    };
-    VK_CHECK(vkCreateBuffer(device, *buffer_create_info, null, *vertex_buffer));
-
-    memory_requirements: VkMemoryRequirements;
-    vkGetBufferMemoryRequirements(device, vertex_buffer, *memory_requirements);
-    
-    // NOTE: HOST_COHERENT_BIT maybe hurt performance, but we're going to replace this soon anyways.
-    memory_found, memory_type_index := find_memory_type(memory_requirements.memoryTypeBits, .HOST_VISIBLE_BIT | .HOST_COHERENT_BIT);
-    if !memory_found return false;
-
-    memory_alloc_info := VkMemoryAllocateInfo.{
-        allocationSize = memory_requirements.size,
-        memoryTypeIndex = memory_type_index,
-    };
-    VK_CHECK(vkAllocateMemory(device, *memory_alloc_info, null, *vertex_buffer_memory));
-    VK_CHECK(vkBindBufferMemory(device, vertex_buffer, vertex_buffer_memory, 0));
+    if !create_buffer(xx buffer_size, .VERTEX_BUFFER_BIT, .HOST_VISIBLE_BIT | .HOST_COHERENT_BIT,
+        *vertex_buffer, *vertex_buffer_memory) return false;
 
     data: *void;
-    VK_CHECK(vkMapMemory(device, vertex_buffer_memory, 0, buffer_create_info.size, 0, *data));
-    memcpy(data, vertices.data, xx buffer_create_info.size);
+    VK_CHECK(vkMapMemory(device, vertex_buffer_memory, 0, xx buffer_size, 0, *data));
+    memcpy(data, vertices.data, buffer_size);
     vkUnmapMemory(device, vertex_buffer_memory);
 
     return true;

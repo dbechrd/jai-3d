@@ -70,6 +70,7 @@ build :: () {
     args := get_build_options(w).compile_time_command_line;
     options := get_build_options(w);
     copy_commonly_propagated_fields(get_build_options(), *options);
+    options.text_output_flags &= ~.OUTPUT_LINK_LINE;
 
     #if VERBOSE {
         log("args: %", args);
