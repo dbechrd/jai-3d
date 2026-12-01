@@ -1,14 +1,24 @@
-//static float2 positions[3] = float2[](
-//    float2(0.0, -0.5),
-//    float2(0.5, 0.5),
-//    float2(-0.5, 0.5)
-//);
-//
-//static float3 colors[3] = float3[](
-//    float3(1.0, 0.0, 0.0),
-//    float3(0.0, 1.0, 0.0),
-//    float3(0.0, 0.0, 1.0)
-//);
+struct PerFrameData {
+    float4x4 model = float4x4(
+        1, 0, 0, 0,
+        0, 1, 0, 0,
+        0, 0, 1, 0,
+        0, 0, 0, 1,
+    );
+    float4x4 view = float4x4(
+        1, 0, 0, 0,
+        0, 1, 0, 0,
+        0, 0, 1, 0,
+        0, 0, 0, 1,
+    );
+    float4x4 proj = float4x4(
+        1, 0, 0, 0,
+        0, 1, 0, 0,
+        0, 0, 1, 0,
+        0, 0, 0, 1,
+    );
+};
+ConstantBuffer<PerFrameData> perFrameData;
 
 struct VertexInput {
     float3 position : POSITION;
@@ -24,7 +34,9 @@ struct VertexOutput {
 [shader("vertex")]
 VertexOutput vertMain(VertexInput input) {
     VertexOutput output;
-    output.sv_position = float4(input.position, 1.0);
+    // output.sv_position = mul(perFrameData.model, float4(input.position, 1.0));
+    // output.sv_position = mul(perFrameData.view, mul(perFrameData.model, float4(input.position, 1.0)));
+    output.sv_position = mul(perFrameData.proj, mul(perFrameData.view, mul(perFrameData.model, float4(input.position, 1.0))));
     output.color = input.color;
     return output;
 }

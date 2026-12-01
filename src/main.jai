@@ -42,6 +42,7 @@
 #import "Print_Vars";
 
 DEBUG :: true;
+MAX_QUEUED_FRAMES :: 2;
 
 debug_callback_handle: VkDebugReportCallbackEXT;
 
@@ -62,6 +63,7 @@ swapchain_image_views: [] VkImageView;
 swapchain_extent: VkExtent2D;
 swapchain: VkSwapchainKHR;
 
+descriptor_set_layout: VkDescriptorSetLayout;
 pipeline_layout: VkPipelineLayout;
 render_pass: VkRenderPass;
 graphics_pipeline: VkPipeline;
@@ -77,12 +79,34 @@ vertex_buffer_memory: VkDeviceMemory;
 index_buffer: VkBuffer;
 index_buffer_memory: VkDeviceMemory;
 
-MAX_QUEUED_FRAMES :: 2;
+Per_Frame_Data :: struct {
+    model: Matrix4;
+    view: Matrix4;
+    proj: Matrix4;
+}
+Uniform_Buffer :: struct {
+    buffer: VkBuffer;
+    memory: VkDeviceMemory;
+    mapped: *void;
+}
+uniform_buffers: [MAX_QUEUED_FRAMES] Uniform_Buffer;
+
+descriptor_pool: VkDescriptorPool;
+descriptor_sets: [MAX_QUEUED_FRAMES] VkDescriptorSet;
+
 command_pool: VkCommandPool;
 command_buffers: [MAX_QUEUED_FRAMES] VkCommandBuffer;
 frame_fences: [MAX_QUEUED_FRAMES] VkFence; // Create with VK_FENCE_CREATE_SIGNALED_BIT.
 image_available_semaphores: [] VkSemaphore;
 render_finished_semaphores: [] VkSemaphore;
+
+Camera :: struct {
+    position : Vector3 = .{ 0, 0, 3 };
+    forward  : Vector3 = .{ 0, 0, -1 };
+    up       : Vector3 = .{ 0, 1, 0 };
+    speed    : float   = 0.03;
+}
+camera: Camera;
 
 frame_index := 0;
 
@@ -136,11 +160,18 @@ main :: () {
     if !create_command_pool_and_barriers() return; 
     defer destroy_command_pool_and_barriers();
 
+    // TODO: One big buffer
     if !create_vertex_buffer() return;
     defer destroy_vertex_buffer();
 
     if !create_index_buffer() return;
     defer destroy_index_buffer();
+
+    if !create_uniform_buffers() return;
+    defer destroy_uniform_buffers();
+
+    if !create_descriptor_pool_and_sets() return;
+    defer destroy_descriptor_pool_and_sets();
 
     // Last defer, we want this to happen before any other cleanup
     defer {
@@ -183,6 +214,12 @@ main :: () {
                     if !it.modifier_flags.packed {
                         if it.key_code == {
                             case .ESCAPE; quit = true;
+                            case #char "W"; camera.position += camera.forward * camera.speed;
+                            case #char "S"; camera.position -= camera.forward * camera.speed;
+                            case #char "A"; camera.position -= normalize(cross(camera.forward, camera.up)) * camera.speed;
+                            case #char "D"; camera.position += normalize(cross(camera.forward, camera.up)) * camera.speed;
+                            case #char "Q"; camera.position += camera.up * camera.speed;
+                            case #char "E"; camera.position -= camera.up * camera.speed;
                         }
                     }
             }
@@ -636,37 +673,33 @@ create_graphics_pipeline :: () -> bool {
     if !success return false;
     defer vkDestroyShaderModule(device, shader_module, null);
     
-    // // Random code I wrote, not used yet:
-    //
-    // descriptor_set_layout_bindings := VkDescriptorSetLayoutBinding.[
-    //     .{
-    //         //binding            =  u32,
-    //         //descriptorType     =  VkDescriptorType,
-    //         //descriptorCount    =  u32,
-    //         //stageFlags         =  VkShaderStageFlags,
-    //         //pImmutableSamplers = *VkSampler,
-    //     }
-    // ];
-    // descriptor_set_layout_create_info := VkDescriptorSetLayoutCreateInfo.{
-    //     bindingCount = descriptor_set_layout_bindings.count,
-    //     pBindings = descriptor_set_layout_bindings.data,
-    // };
-    // descriptor_set_layout: VkDescriptorSetLayout;
-    // VK_CHECK(vkCreateDescriptorSetLayout(device, *descriptor_set_layout_create_info, null, *descriptor_set_layout));
-    // descriptor_set_layouts := VkDescriptorSetLayout.[descriptor_set_layout];
-    // push_constant_ranges := VkPushConstantRange.[
-    //     .{
-    //         // stageFlags = .VERTEX_BIT | .FRAGMENT_BIT,
-    //         //offset     = u32,
-    //         //size       = u32,
-    //     }
-    // ];
+    descriptor_set_layout_create_info := VkDescriptorSetLayoutCreateInfo.{
+        pBindings = VkDescriptorSetLayoutBinding.[
+            .{
+                binding            = 0,
+                descriptorType     = .UNIFORM_BUFFER,
+                descriptorCount    = 1,  // >1 for arrays, e.g. bone transform buffers
+                stageFlags         = .VERTEX_BIT,
+                //pImmutableSamplers = *VkSampler,  // "for image samplers"?
+            }].data,
+        //---------------------------------------
+        bindingCount = 1,  // ^MUST MATCH ARRAY^
+        //---------------------------------------
+    };
+    VK_CHECK(vkCreateDescriptorSetLayout(device, *descriptor_set_layout_create_info, null, *descriptor_set_layout));
 
+    push_constant_ranges := VkPushConstantRange.[
+        .{
+            // stageFlags = .VERTEX_BIT | .FRAGMENT_BIT,
+            //offset     = u32,
+            //size       = u32,
+        }
+    ];
     pipeline_layout_create_info := VkPipelineLayoutCreateInfo.{
-        setLayoutCount         = 0,  // descriptor_set_layouts.count
-     // pSetLayouts            = descriptor_set_layouts.data;
-        pushConstantRangeCount = 0,  // push_constant_ranges.count
-     // pPushConstantRanges    = push_constant_ranges.data,
+        setLayoutCount         = 1,
+        pSetLayouts            = *descriptor_set_layout,
+        // pushConstantRangeCount = 0,  // push_constant_ranges.count  // for shader constants, static branching
+        // pPushConstantRanges    = push_constant_ranges.data,
     };
     VK_CHECK(vkCreatePipelineLayout(device, *pipeline_layout_create_info, null, *pipeline_layout));
 
@@ -727,7 +760,7 @@ create_graphics_pipeline :: () -> bool {
             // note: for shadow maps: depthClampEnable, depthBias*
             .{
                 polygonMode = .FILL,       // .LINE for wireframe, but making this dynamic requires an extension. try using a barycentric wireframe shader instead. could be cool.
-                cullMode    = .BACK_BIT,   // .NONE for debugging, culls backfaces
+                cullMode    = .NONE, //.BACK_BIT,   // .NONE for debugging, culls backfaces
                 frontFace   = .CLOCKWISE,  // .COUNTER_CLOCKWISE, a silly OpenGL decision
                 lineWidth   = 1.0,         // > 1.0 requires wideLines GPU feature
             }].data,
@@ -795,6 +828,8 @@ destroy_graphics_pipeline :: () {
     graphics_pipeline = null;
     vkDestroyPipelineLayout(device, pipeline_layout, null);
     pipeline_layout = null;
+    vkDestroyDescriptorSetLayout(device, descriptor_set_layout, null);
+    descriptor_set_layout = null;
 }
 
 create_framebuffers :: () -> bool {
@@ -963,10 +998,15 @@ copy_buffer :: (src: VkBuffer, dst: VkBuffer, size: s64) -> bool {
 
 create_vertex_buffer :: () -> bool {
     vertices := Vertex.[
-        .{ position=.{-0.5, -0.5, 1.0}, color=.{1.0, 0.0, 0.0, 1.0} },
-        .{ position=.{ 0.5, -0.5, 1.0}, color=.{0.0, 1.0, 0.0, 1.0} },
-        .{ position=.{ 0.5,  0.5, 1.0}, color=.{0.0, 0.0, 1.0, 1.0} },
-        .{ position=.{-0.5,  0.5, 1.0}, color=.{1.0, 1.0, 1.0, 1.0} },
+        .{ position=.{-0.5, -0.5, 0.5}, color=.{1.0, 0.0, 0.0, 1.0} },
+        .{ position=.{ 0.5, -0.5, 0.5}, color=.{0.0, 1.0, 0.0, 1.0} },
+        .{ position=.{ 0.5,  0.5, 0.5}, color=.{0.0, 0.0, 1.0, 1.0} },
+        .{ position=.{-0.5,  0.5, 0.5}, color=.{1.0, 1.0, 1.0, 1.0} },
+
+        .{ position=.{-0.2, -0.2, 0.7}, color=.{0.6, 0.0, 0.0, 1.0} },
+        .{ position=.{ 0.2, -0.2, 0.7}, color=.{0.0, 0.6, 0.0, 1.0} },
+        .{ position=.{ 0.2,  0.2, 0.7}, color=.{0.0, 0.0, 0.6, 1.0} },
+        .{ position=.{-0.2,  0.2, 0.7}, color=.{0.6, 0.6, 0.6, 1.0} },
     ];
     buffer_size := size_of(type_of(vertices[0])) * vertices.count;
 
@@ -1001,7 +1041,10 @@ destroy_vertex_buffer :: () {
 }
 
 create_index_buffer :: () -> bool {
-    indices := u16.[ 0, 1, 2, 2, 3, 0 ];
+    indices := u16.[
+        0, 1, 2, 2, 3, 0,
+        4, 5, 6, 6, 7, 4,
+    ];
     buffer_size := size_of(type_of(indices[0])) * indices.count;
 
     staging_buffer: VkBuffer;
@@ -1034,6 +1077,83 @@ destroy_index_buffer :: () {
     vkFreeMemory(device, index_buffer_memory, null);
 }
 
+create_uniform_buffers :: () -> bool {
+    buffer_size := size_of(Per_Frame_Data);
+
+    for uniform_buffers {
+        if !create_buffer(buffer_size, .UNIFORM_BUFFER_BIT, .HOST_VISIBLE_BIT | .HOST_COHERENT_BIT,
+                *it.buffer, *it.memory)
+            return false;
+        VK_CHECK(vkMapMemory(device, it.memory, 0, xx buffer_size, 0, *it.mapped));
+    }
+
+    return true;
+}
+
+destroy_uniform_buffers :: () {
+    for * uniform_buffers {
+        vkDestroyBuffer(device, it.buffer, null);
+        vkFreeMemory(device, it.memory, null);
+        it.* = .{};
+    }
+}
+
+create_descriptor_pool_and_sets :: () -> bool {
+    descriptor_pool_create_info := VkDescriptorPoolCreateInfo.{
+        maxSets = MAX_QUEUED_FRAMES,
+        poolSizeCount = 1,
+        pPoolSizes = VkDescriptorPoolSize.[.{
+            type            = .UNIFORM_BUFFER,
+            descriptorCount = MAX_QUEUED_FRAMES,
+        }].data,
+    };
+    VK_CHECK(vkCreateDescriptorPool(device, *descriptor_pool_create_info, null, *descriptor_pool));
+
+    // we need N copies of the layout.. -_-
+    descriptor_set_layouts: [MAX_QUEUED_FRAMES] VkDescriptorSetLayout;
+    for * descriptor_set_layouts {
+        it.* = descriptor_set_layout;
+    }
+
+    descriptor_set_allocate_info := VkDescriptorSetAllocateInfo.{
+        descriptorPool = descriptor_pool,
+        descriptorSetCount = MAX_QUEUED_FRAMES,
+        pSetLayouts = descriptor_set_layouts.data,
+    };
+    VK_CHECK(vkAllocateDescriptorSets(device, *descriptor_set_allocate_info, descriptor_sets.data));
+
+    for descriptor_sets {
+        write_descriptor_set := VkWriteDescriptorSet.{
+            dstSet           = it,
+            dstBinding       = 0,
+            dstArrayElement  = 0,
+            descriptorCount  = 1,
+            descriptorType   = .UNIFORM_BUFFER,
+            pBufferInfo      = VkDescriptorBufferInfo.[
+                .{
+                    buffer = uniform_buffers[it_index].buffer,
+                    offset = 0,
+                    range  = size_of(Per_Frame_Data),
+                }].data,
+            // pImageInfo       = null,
+            // pTexelBufferView = null,
+        };
+        vkUpdateDescriptorSets(device, 1, *write_descriptor_set, 0, null);
+    }
+
+    return true;
+}
+
+destroy_descriptor_pool_and_sets :: () {
+    // sets implicitly destroyed by pool
+    vkDestroyDescriptorPool(device, descriptor_pool, null);
+}
+
+swapchain_is_wrong_size :: () -> bool {
+    result := window_size.width != xx swapchain_extent.width || window_size.height != xx swapchain_extent.height;
+    return result;
+}
+
 recreate_swapchain :: () -> bool {
     vkDeviceWaitIdle(device);
 
@@ -1046,19 +1166,85 @@ recreate_swapchain :: () -> bool {
     return true;
 }
 
-swapchain_is_wrong_size :: () -> bool {
-    result := window_size.width != xx swapchain_extent.width || window_size.height != xx swapchain_extent.height;
-    return result;
+to_radians :: (degrees: float) -> float {
+    return degrees * PI / 180;
+}
+
+printed := false;
+
+update_per_frame_data :: (queued_frame_index: int) {
+    time := seconds_since_init().(float);
+
+    per_frame_data: Per_Frame_Data;
+
+    // ubo.model = glm::rotate(glm::mat4(1.0f), time * glm::radians(90.0f), glm::vec3(0.0f, 0.0f, 1.0f));
+
+    quat: Quaternion;
+    set_from_axis_and_angle(*quat, Vector3.{ 0, 0, 1 }, time * to_radians(90));
+    per_frame_data.model = identity_of(Matrix4);
+    // per_frame_data.model = rotate(per_frame_data.model, quat);
+    // per_frame_data.model._14 = 0.4;
+    // per_frame_data.model._24 = 0.0;
+
+    //
+    // https://threejs.org/editor/
+    //
+    // new THREE.Matrix4().lookAt(new THREE.Vector3(2, 2, 2), new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, 0, 1));
+    // -0.707,  0.707, 0,     0
+    // -0.408, -0.408, 0.816, 0
+    //  0.577,  0.577, 0.577, 0
+    //  0    ,  0    , 0    , 1
+    //
+    // new THREE.PerspectiveCamera( 90, 640 / 480, 0.1, 10 ).projectionMatrix
+    //
+    // 0.750, 0   ,  0   ,  0,
+    // 0    , 1.00,  0   ,  0,
+    // 0    , 0   , -1.02, -1,
+    // 0    , 0   , -0.20,  0
+    //
+    // updateProjectionMatrix() - https://github.com/mrdoob/three.js/blob/7e89746a687bb88271253698fa108b1dd59825d0/src/cameras/PerspectiveCamera.js#L353
+    // makePerspective()        - https://github.com/mrdoob/three.js/blob/36c5602d87489579523978c942ee51b8396b5c65/src/math/Matrix4.js#L1142
+    //
+
+    // ubo.view = glm::lookAt(glm::vec3(2.0f, 2.0f, 2.0f), glm::vec3(0.0f, 0.0f, 0.0f), glm::vec3(0.0f, 0.0f, 1.0f));
+    x, y := get_mouse_pointer_position(window, false);
+    per_frame_data.view = make_look_at_matrix(camera.position, camera.position + camera.forward, camera.up, false);
+    // per_frame_data.view._34 = 0;  // this has a value of -3 in jai but 0 in threejs, so i clear it.. need to figure out why
+    // per_frame_data.view = identity_of(Matrix4);
+
+    // ubo.proj = glm::perspective(glm::radians(45.0f), swapChainExtent.width / (float) swapChainExtent.height, 0.1f, 10.0f);
+    // per_frame_data.proj = orthographic_projection_matrix(-10, 10, 10, -10, -10, 10);
+    per_frame_data.proj = make_projection_matrix(to_radians(45), swapchain_extent.width / swapchain_extent.height.(float), 0.1, 10);
+    // swap(*per_frame_data.proj._34, *per_frame_data.proj._43);
+    // per_frame_data.proj.coef[1][1] *= -1;    // maybe??
+    // per_frame_data.proj = identity_of(Matrix4);
+
+    if !printed {
+        push_context {
+            context.print_style.default_format_float.width = 6;
+            context.print_style.default_format_float.trailing_width = 3;
+            context.print_style.default_format_float.zero_removal = .ONE_ZERO_AFTER_DECIMAL;
+            context.print_style.struct_printer = my_math_struct_printer;
+            log("swapchain_extent: %, %\n", swapchain_extent.width, swapchain_extent.height);
+            log("per_frame_data.model\n%", per_frame_data.model);
+            log("per_frame_data.view\n%", per_frame_data.view);
+            log("per_frame_data.proj\n%", per_frame_data.proj);
+            log("\n");
+            printed = true;
+        }
+    }
+
+    memcpy(uniform_buffers[queued_frame_index].mapped, *per_frame_data, size_of(Per_Frame_Data));
 }
 
 draw_frame :: (device: VkDevice) -> bool {
     // log("Frame %", frame_index);
 
-    queue_frame_index := frame_index % MAX_QUEUED_FRAMES;
+    queued_frame_index := frame_index % MAX_QUEUED_FRAMES;
     swapchain_image_semaphore_index := frame_index % swapchain_images.count;
     frame_index += 1;
     
-    VK_CHECK(vkWaitForFences(device, 1, *frame_fences[queue_frame_index], VK_TRUE, U64_MAX));
+    VK_CHECK(vkWaitForFences(device, 1, *frame_fences[queued_frame_index], VK_TRUE, U64_MAX));
 
     swapchain_image_index: u32;
     result := vkAcquireNextImageKHR(device, swapchain, U64_MAX,
@@ -1080,9 +1266,11 @@ draw_frame :: (device: VkDevice) -> bool {
     // returns early preventing vkQueueSubmit from ever signaling the fence again. This seems
     // incredibly unlikely with double-buffering (since we use multiple fences), but could maybe
     // still happen in theory?
-    VK_CHECK(vkResetFences(device, 1, *frame_fences[queue_frame_index]));
+    VK_CHECK(vkResetFences(device, 1, *frame_fences[queued_frame_index]));
 
-    command_buffer := command_buffers[queue_frame_index];
+    update_per_frame_data(queued_frame_index);
+
+    command_buffer := command_buffers[queued_frame_index];
 
     begin_info := VkCommandBufferBeginInfo.{
         flags = .ONE_TIME_SUBMIT_BIT  // will be immediately reused after submission (due to double/triple buffering)
@@ -1153,10 +1341,11 @@ draw_frame :: (device: VkDevice) -> bool {
         scissor := VkRect2D.{ extent=swapchain_extent };
         vkCmdSetScissor(command_buffer, 0, 1, *scissor);
 
+        vkCmdBindDescriptorSets(command_buffer, .GRAPHICS, pipeline_layout, 0, 1, *descriptor_sets[queued_frame_index], 0, null);
         vkCmdBindVertexBuffers(command_buffer, 0, 1, *vertex_buffer, VkDeviceSize.[xx 0].data);
         vkCmdBindIndexBuffer(command_buffer, index_buffer, 0, .UINT16);
         // vkCmdDraw(command_buffer, 3, 1, 0, 0);
-        vkCmdDrawIndexed(command_buffer, 6, 1, 0, 0, 0);
+        vkCmdDrawIndexed(command_buffer, 12, 1, 0, 0, 0);
     }
     vkCmdEndRenderPass(command_buffer);
 
@@ -1171,7 +1360,7 @@ draw_frame :: (device: VkDevice) -> bool {
         signalSemaphoreCount = 1,
         pSignalSemaphores    = *render_finished_semaphores[swapchain_image_semaphore_index],
     };
-    VK_CHECK(vkQueueSubmit(queue, 1, *submit_info, frame_fences[queue_frame_index]));
+    VK_CHECK(vkQueueSubmit(queue, 1, *submit_info, frame_fences[queued_frame_index]));
 
     present_info := VkPresentInfoKHR.{
         waitSemaphoreCount = 1,
@@ -1206,4 +1395,71 @@ offset_of :: ($T: Type, $member: string) -> int {
 
     assert(false, "Type '%' does not have member '%'", T, member);
     return -1;
+}
+
+my_print_matrix :: (builder: *String_Builder, any: Any, user_data: *void) -> bool {
+    ti := any.type;
+    assert(ti.type == .STRUCT);
+
+    tis := cast(*Type_Info_Struct) ti;
+
+    coef_member: *Type_Info_Struct_Member;
+    is_matrix := false;
+    for * tis.members {
+        if it.name == "IsMatrixFromMathModule"  is_matrix = true;  // @Robustness: Could do this better!
+        else if it.name == "coef"  coef_member = it;
+    }
+
+    if !is_matrix   return false;
+    if !coef_member return false;
+
+    if coef_member.type.type != .ARRAY return false;
+
+    tia_outer := cast(*Type_Info_Array) coef_member.type;
+    if tia_outer.element_type.type != .ARRAY return false;
+
+    tia_inner := cast(*Type_Info_Array) tia_outer.element_type;
+
+    I := tia_inner.array_count;
+    J := tia_outer.array_count;
+
+    if I < 0 return false;
+    if J < 0 return false;
+
+    p := cast(*float) any.value_pointer;
+    for j: 0..J-1 {
+        append(builder, "(");
+
+        for i: 0..I-1 {
+            print_to_builder(builder, "%", p.*);
+            if i < I-1 append(builder, ", ");
+            p += 1;
+        }
+
+        append(builder, ")");
+        if j < J-1 append(builder, "\n");
+    }
+
+    return true;
+}
+
+my_math_struct_printer :: (builder: *String_Builder, any: Any, user_data: *void) -> bool {
+    ti := any.type;
+    if ti == type_info(Vector2) {
+        v := cast(*Vector2) any.value_pointer;
+        print_to_builder(builder, "(%, %)", v.x, v.y);
+        return true;
+    } else if ti == type_info(Vector3) {
+        v := cast(*Vector3) any.value_pointer;
+        print_to_builder(builder, "(%, %, %)", v.x, v.y, v.z);
+        return true;
+    } else if ti == type_info(Vector4) {
+        v := cast(*Vector4) any.value_pointer;
+        print_to_builder(builder, "(%, %, %, %)", v.x, v.y, v.z, v.w);
+        return true;
+    } else if (ti.type == .STRUCT) && my_print_matrix(builder, any, user_data) {
+        return true;
+    }
+
+    return false;
 }

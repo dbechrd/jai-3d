@@ -26,6 +26,7 @@ build :: () {
         slang_result, slang_output, slang_error := run_command(
             "slangc",
             shader_source_path,
+            "-matrix-layout-row-major",
             "-target",
             "spirv",
             "-profile",
