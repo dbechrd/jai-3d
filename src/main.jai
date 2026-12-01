@@ -101,14 +101,17 @@ image_available_semaphores: [] VkSemaphore;
 render_finished_semaphores: [] VkSemaphore;
 
 Camera :: struct {
-    position : Vector3 = .{ 0, 0, 3 };
-    forward  : Vector3 = .{ 0, 0, -1 };
-    up       : Vector3 = .{ 0, 1, 0 };
+    position : Vector3 = .{ 0.0, 0.5, 3.0 };
+    forward  : Vector3 = .{ 0.0, 0.0,-1.0 };
+    up       : Vector3 = .{ 0.0, 1.0, 0.0 };
     speed    : float   = 0.03;
 }
 camera: Camera;
 
 frame_index := 0;
+fps: float;
+smooth_fps: float;
+now: float64;
 
 #import "String";
 #import "System";
@@ -183,9 +186,6 @@ main :: () {
 
     context.lumberjack.log_source = "";
 
-    fps: float;
-    smooth_fps: float;
-    now: float64;
     last_frame_start := seconds_since_init() - 1.0/60.0;
 
     quit := false;
@@ -218,10 +218,11 @@ main :: () {
                             case #char "S"; camera.position -= camera.forward * camera.speed;
                             case #char "A"; camera.position -= normalize(cross(camera.forward, camera.up)) * camera.speed;
                             case #char "D"; camera.position += normalize(cross(camera.forward, camera.up)) * camera.speed;
-                            case #char "Q"; camera.position += camera.up * camera.speed;
-                            case #char "E"; camera.position -= camera.up * camera.speed;
+                            case #char "Q"; camera.position -= camera.up * camera.speed;
+                            case #char "E"; camera.position += camera.up * camera.speed;
                         }
                     }
+                // TODO: See "Mouse input" @ https://learnopengl.com/Getting-started/Camera
             }
         }
 
@@ -998,15 +999,23 @@ copy_buffer :: (src: VkBuffer, dst: VkBuffer, size: s64) -> bool {
 
 create_vertex_buffer :: () -> bool {
     vertices := Vertex.[
-        .{ position=.{-0.5, -0.5, 0.5}, color=.{1.0, 0.0, 0.0, 1.0} },
-        .{ position=.{ 0.5, -0.5, 0.5}, color=.{0.0, 1.0, 0.0, 1.0} },
-        .{ position=.{ 0.5,  0.5, 0.5}, color=.{0.0, 0.0, 1.0, 1.0} },
-        .{ position=.{-0.5,  0.5, 0.5}, color=.{1.0, 1.0, 1.0, 1.0} },
+        // floor
+        .{ position=.{-1.0, 0.0, -1.0}, color=.{0.3, 0.3, 0.4, 1.0} },
+        .{ position=.{ 1.0, 0.0, -1.0}, color=.{0.3, 0.3, 0.4, 1.0} },
+        .{ position=.{ 1.0, 0.0,  1.0}, color=.{0.3, 0.3, 0.4, 1.0} },
+        .{ position=.{-1.0, 0.0,  1.0}, color=.{0.3, 0.3, 0.4, 1.0} },
 
-        .{ position=.{-0.2, -0.2, 0.7}, color=.{0.6, 0.0, 0.0, 1.0} },
-        .{ position=.{ 0.2, -0.2, 0.7}, color=.{0.0, 0.6, 0.0, 1.0} },
-        .{ position=.{ 0.2,  0.2, 0.7}, color=.{0.0, 0.0, 0.6, 1.0} },
-        .{ position=.{-0.2,  0.2, 0.7}, color=.{0.6, 0.6, 0.6, 1.0} },
+        // big square
+        .{ position=.{-0.5, 0.0, 0.5}, color=.{1.0, 0.0, 0.0, 1.0} },
+        .{ position=.{ 0.5, 0.0, 0.5}, color=.{0.0, 1.0, 0.0, 1.0} },
+        .{ position=.{ 0.5, 1.0, 0.5}, color=.{0.0, 0.0, 1.0, 1.0} },
+        .{ position=.{-0.5, 1.0, 0.5}, color=.{1.0, 1.0, 1.0, 1.0} },
+
+        // closer small square
+        .{ position=.{-0.2, 0.0, 0.7}, color=.{0.6, 0.0, 0.0, 1.0} },
+        .{ position=.{ 0.2, 0.0, 0.7}, color=.{0.0, 0.6, 0.0, 1.0} },
+        .{ position=.{ 0.2, 0.5, 0.7}, color=.{0.0, 0.0, 0.6, 1.0} },
+        .{ position=.{-0.2, 0.5, 0.7}, color=.{0.6, 0.6, 0.6, 1.0} },
     ];
     buffer_size := size_of(type_of(vertices[0])) * vertices.count;
 
@@ -1041,10 +1050,17 @@ destroy_vertex_buffer :: () {
 }
 
 create_index_buffer :: () -> bool {
-    indices := u16.[
-        0, 1, 2, 2, 3, 0,
-        4, 5, 6, 6, 7, 4,
-    ];
+    rect_indices := u16.[0, 1, 2, 2, 3, 0];
+    indices: [6*3] u16;
+    for rect: 0..(indices.count/rect_indices.count)-1 {
+        for index: 0..rect_indices.count-1 {
+            indices[rect*rect_indices.count+index] = xx (rect_indices[index] + rect * 4);
+        }
+    }
+    for indices {
+        print("%, ", it);
+    }
+    print("\n");
     buffer_size := size_of(type_of(indices[0])) * indices.count;
 
     staging_buffer: VkBuffer;
@@ -1173,64 +1189,32 @@ to_radians :: (degrees: float) -> float {
 printed := false;
 
 update_per_frame_data :: (queued_frame_index: int) {
-    time := seconds_since_init().(float);
-
     per_frame_data: Per_Frame_Data;
 
-    // ubo.model = glm::rotate(glm::mat4(1.0f), time * glm::radians(90.0f), glm::vec3(0.0f, 0.0f, 1.0f));
-
     quat: Quaternion;
-    set_from_axis_and_angle(*quat, Vector3.{ 0, 0, 1 }, time * to_radians(90));
+    set_from_axis_and_angle(*quat, Vector3.{ 0, 1, 0 }, xx now * to_radians(90));
     per_frame_data.model = identity_of(Matrix4);
     // per_frame_data.model = rotate(per_frame_data.model, quat);
-    // per_frame_data.model._14 = 0.4;
-    // per_frame_data.model._24 = 0.0;
 
-    //
-    // https://threejs.org/editor/
-    //
-    // new THREE.Matrix4().lookAt(new THREE.Vector3(2, 2, 2), new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, 0, 1));
-    // -0.707,  0.707, 0,     0
-    // -0.408, -0.408, 0.816, 0
-    //  0.577,  0.577, 0.577, 0
-    //  0    ,  0    , 0    , 1
-    //
-    // new THREE.PerspectiveCamera( 90, 640 / 480, 0.1, 10 ).projectionMatrix
-    //
-    // 0.750, 0   ,  0   ,  0,
-    // 0    , 1.00,  0   ,  0,
-    // 0    , 0   , -1.02, -1,
-    // 0    , 0   , -0.20,  0
-    //
-    // updateProjectionMatrix() - https://github.com/mrdoob/three.js/blob/7e89746a687bb88271253698fa108b1dd59825d0/src/cameras/PerspectiveCamera.js#L353
-    // makePerspective()        - https://github.com/mrdoob/three.js/blob/36c5602d87489579523978c942ee51b8396b5c65/src/math/Matrix4.js#L1142
-    //
-
-    // ubo.view = glm::lookAt(glm::vec3(2.0f, 2.0f, 2.0f), glm::vec3(0.0f, 0.0f, 0.0f), glm::vec3(0.0f, 0.0f, 1.0f));
     x, y := get_mouse_pointer_position(window, false);
     per_frame_data.view = make_look_at_matrix(camera.position, camera.position + camera.forward, camera.up, false);
-    // per_frame_data.view._34 = 0;  // this has a value of -3 in jai but 0 in threejs, so i clear it.. need to figure out why
-    // per_frame_data.view = identity_of(Matrix4);
+    per_frame_data.proj = make_projection_matrix(to_radians(45), swapchain_extent.width / swapchain_extent.height.(float), 0.1, 1000);
+    per_frame_data.proj.coef[1][1] *= -1;  // swap the y.. cus idk why. ugh.
 
-    // ubo.proj = glm::perspective(glm::radians(45.0f), swapChainExtent.width / (float) swapChainExtent.height, 0.1f, 10.0f);
-    // per_frame_data.proj = orthographic_projection_matrix(-10, 10, 10, -10, -10, 10);
-    per_frame_data.proj = make_projection_matrix(to_radians(45), swapchain_extent.width / swapchain_extent.height.(float), 0.1, 10);
-    // swap(*per_frame_data.proj._34, *per_frame_data.proj._43);
-    // per_frame_data.proj.coef[1][1] *= -1;    // maybe??
-    // per_frame_data.proj = identity_of(Matrix4);
-
-    if !printed {
-        push_context {
-            context.print_style.default_format_float.width = 6;
-            context.print_style.default_format_float.trailing_width = 3;
-            context.print_style.default_format_float.zero_removal = .ONE_ZERO_AFTER_DECIMAL;
-            context.print_style.struct_printer = my_math_struct_printer;
-            log("swapchain_extent: %, %\n", swapchain_extent.width, swapchain_extent.height);
-            log("per_frame_data.model\n%", per_frame_data.model);
-            log("per_frame_data.view\n%", per_frame_data.view);
-            log("per_frame_data.proj\n%", per_frame_data.proj);
-            log("\n");
-            printed = true;
+    #if 0 {
+        if !printed {
+            push_context {
+                context.print_style.default_format_float.width = 6;
+                context.print_style.default_format_float.trailing_width = 3;
+                context.print_style.default_format_float.zero_removal = .ONE_ZERO_AFTER_DECIMAL;
+                context.print_style.struct_printer = my_math_struct_printer;
+                log("swapchain_extent: %, %\n", swapchain_extent.width, swapchain_extent.height);
+                log("per_frame_data.model\n%", per_frame_data.model);
+                log("per_frame_data.view\n%", per_frame_data.view);
+                log("per_frame_data.proj\n%", per_frame_data.proj);
+                log("\n");
+                printed = true;
+            }
         }
     }
 
@@ -1345,7 +1329,7 @@ draw_frame :: (device: VkDevice) -> bool {
         vkCmdBindVertexBuffers(command_buffer, 0, 1, *vertex_buffer, VkDeviceSize.[xx 0].data);
         vkCmdBindIndexBuffer(command_buffer, index_buffer, 0, .UINT16);
         // vkCmdDraw(command_buffer, 3, 1, 0, 0);
-        vkCmdDrawIndexed(command_buffer, 12, 1, 0, 0, 0);
+        vkCmdDrawIndexed(command_buffer, 6*3, 1, 0, 0, 0);
     }
     vkCmdEndRenderPass(command_buffer);
 
