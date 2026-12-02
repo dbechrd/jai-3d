@@ -47,7 +47,7 @@ MAX_QUEUED_FRAMES :: 2;
 debug_callback_handle: VkDebugReportCallbackEXT;
 
 window: Window_Type;
-window_size := VkExtent2D.{ 640, 480 };
+window_size := VkExtent2D.{ 1600, 900 };
 
 instance: VkInstance;
 surface: VkSurfaceKHR;
@@ -104,9 +104,14 @@ Camera :: struct {
     position : Vector3 = .{ 0.0, 0.5, 3.0 };
     forward  : Vector3 = .{ 0.0, 0.0,-1.0 };
     up       : Vector3 = .{ 0.0, 1.0, 0.0 };
-    speed    : float   = 0.03;
+    speed    : float   = 10.0;
 }
 camera: Camera;
+
+Input_Cmd :: struct {
+    forward, back, left, right, up, down: bool;
+}
+input_cmd: Input_Cmd;
 
 frame_index := 0;
 fps: float;
@@ -214,17 +219,24 @@ main :: () {
                     if !it.modifier_flags.packed {
                         if it.key_code == {
                             case .ESCAPE; quit = true;
-                            case #char "W"; camera.position += camera.forward * camera.speed;
-                            case #char "S"; camera.position -= camera.forward * camera.speed;
-                            case #char "A"; camera.position -= normalize(cross(camera.forward, camera.up)) * camera.speed;
-                            case #char "D"; camera.position += normalize(cross(camera.forward, camera.up)) * camera.speed;
-                            case #char "Q"; camera.position -= camera.up * camera.speed;
-                            case #char "E"; camera.position += camera.up * camera.speed;
+                            case #char "W"; input_cmd.forward = xx it.key_pressed;
+                            case #char "S"; input_cmd.back    = xx it.key_pressed;
+                            case #char "A"; input_cmd.left    = xx it.key_pressed;
+                            case #char "D"; input_cmd.right   = xx it.key_pressed;
+                            case #char "Q"; input_cmd.down    = xx it.key_pressed;
+                            case #char "E"; input_cmd.up      = xx it.key_pressed;
                         }
                     }
                 // TODO: See "Mouse input" @ https://learnopengl.com/Getting-started/Camera
             }
         }
+
+        if input_cmd.forward then camera.position += camera.forward * camera.speed * delta_time;
+        if input_cmd.back    then camera.position -= camera.forward * camera.speed * delta_time;
+        if input_cmd.left    then camera.position -= normalize(cross(camera.forward, camera.up)) * camera.speed * delta_time;
+        if input_cmd.right   then camera.position += normalize(cross(camera.forward, camera.up)) * camera.speed * delta_time;
+        if input_cmd.down    then camera.position -= camera.up * camera.speed * delta_time;
+        if input_cmd.up      then camera.position += camera.up * camera.speed * delta_time;
 
         if !window_minimized && window_size.width && window_size.height {
             if !draw_frame(device) break;
@@ -761,9 +773,10 @@ create_graphics_pipeline :: () -> bool {
             // note: for shadow maps: depthClampEnable, depthBias*
             .{
                 polygonMode = .FILL,       // .LINE for wireframe, but making this dynamic requires an extension. try using a barycentric wireframe shader instead. could be cool.
-                cullMode    = .NONE, //.BACK_BIT,   // .NONE for debugging, culls backfaces
-                frontFace   = .CLOCKWISE,  // .COUNTER_CLOCKWISE, a silly OpenGL decision
+                cullMode    = .BACK_BIT,   // cull backfaces
+                frontFace   = .CLOCKWISE,  // maybe i'll change this to CCW later.. hmm
                 lineWidth   = 1.0,         // > 1.0 requires wideLines GPU feature
+                // cullMode    = .NONE,       // for debugging
             }].data,
         pMultisampleState = VkPipelineMultisampleStateCreateInfo.[
             // todo: requires enabling a physical device feature, disabled for now
@@ -1006,16 +1019,16 @@ create_vertex_buffer :: () -> bool {
         .{ position=.{-1.0, 0.0,  1.0}, color=.{0.3, 0.3, 0.4, 1.0} },
 
         // big square
-        .{ position=.{-0.5, 0.0, 0.5}, color=.{1.0, 0.0, 0.0, 1.0} },
-        .{ position=.{ 0.5, 0.0, 0.5}, color=.{0.0, 1.0, 0.0, 1.0} },
-        .{ position=.{ 0.5, 1.0, 0.5}, color=.{0.0, 0.0, 1.0, 1.0} },
-        .{ position=.{-0.5, 1.0, 0.5}, color=.{1.0, 1.0, 1.0, 1.0} },
+        .{ position=.{-0.5, 1.0, 0.5}, color=.{1.0, 0.0, 0.0, 1.0} },
+        .{ position=.{ 0.5, 1.0, 0.5}, color=.{0.0, 1.0, 0.0, 1.0} },
+        .{ position=.{ 0.5, 0.0, 0.5}, color=.{0.0, 0.0, 1.0, 1.0} },
+        .{ position=.{-0.5, 0.0, 0.5}, color=.{1.0, 1.0, 1.0, 1.0} },
 
         // closer small square
-        .{ position=.{-0.2, 0.0, 0.7}, color=.{0.6, 0.0, 0.0, 1.0} },
-        .{ position=.{ 0.2, 0.0, 0.7}, color=.{0.0, 0.6, 0.0, 1.0} },
-        .{ position=.{ 0.2, 0.5, 0.7}, color=.{0.0, 0.0, 0.6, 1.0} },
-        .{ position=.{-0.2, 0.5, 0.7}, color=.{0.6, 0.6, 0.6, 1.0} },
+        .{ position=.{-0.2, 0.5, 0.7}, color=.{0.6, 0.6, 0.6, 0.3} },
+        .{ position=.{ 0.2, 0.5, 0.7}, color=.{0.6, 0.6, 0.6, 0.3} },
+        .{ position=.{ 0.2, 0.0, 0.7}, color=.{0.6, 0.6, 0.6, 0.3} },
+        .{ position=.{-0.2, 0.0, 0.7}, color=.{0.6, 0.6, 0.6, 0.3} },
     ];
     buffer_size := size_of(type_of(vertices[0])) * vertices.count;
 
@@ -1199,7 +1212,7 @@ update_per_frame_data :: (queued_frame_index: int) {
     x, y := get_mouse_pointer_position(window, false);
     per_frame_data.view = make_look_at_matrix(camera.position, camera.position + camera.forward, camera.up, false);
     per_frame_data.proj = make_projection_matrix(to_radians(45), swapchain_extent.width / swapchain_extent.height.(float), 0.1, 1000);
-    per_frame_data.proj.coef[1][1] *= -1;  // swap the y.. cus idk why. ugh.
+    // per_frame_data.proj.coef[1][1] *= -1;  // swap the y.. cus idk why. ugh.
 
     #if 0 {
         if !printed {
@@ -1314,9 +1327,9 @@ draw_frame :: (device: VkDevice) -> bool {
 
         viewport := VkViewport.{
             x        = 0.0,
-            y        = 0.0,
-            width    = xx swapchain_extent.width,
-            height   = xx swapchain_extent.height,
+            y        = swapchain_extent.height.(float),
+            width    = swapchain_extent.width.(float),
+            height   = -swapchain_extent.height.(float),
             minDepth = 0.0,
             maxDepth = 1.0,
         };
