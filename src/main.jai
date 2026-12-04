@@ -101,9 +101,9 @@ image_available_semaphores: [] VkSemaphore;
 render_finished_semaphores: [] VkSemaphore;
 
 Camera :: struct {
-    position : Vector3 = .{ 0.0, 0.5, 3.0 };
-    forward  : Vector3 = .{ 0.0, 0.0,-1.0 };
-    up       : Vector3 = .{ 0.0, 1.0, 0.0 };
+    position : Vector3 = { 0.0, 0.5, 3.0 };
+    forward  : Vector3 = { 0.0, -0.2,-1.0 };
+    up       : Vector3 = { 0.0, 1.0, 0.0 };
     speed    : float   = 10.0;
 }
 camera: Camera;
@@ -209,7 +209,7 @@ main :: () {
         update_window_events();
         resizes := get_window_resizes();
         for resizes if it.window == window {
-            window_size = .{ xx it.width, xx it.height };
+            window_size = { xx it.width, xx it.height };
         }
 
         for events_this_frame {
@@ -265,7 +265,7 @@ VK_CHECK :: (result: VkResult, desc := "", $skip_return := false, loc := #caller
         message := builder_to_string(*builder);
         log_error(message, loc=loc);
         #if !skip_return {
-            `return false;
+            return,invoker false;
         }
     }
 }
@@ -363,6 +363,7 @@ create_instance :: () -> bool {
     };
 
     #if DEBUG {
+        // TODO: Use VK_EXT_debug_utils if supported
         debug_create_info := create_info;
         debug_create_info.enabledLayerCount = 1;
         // debug_create_info.ppEnabledLayerNames = *u8.["VK_LAYER_LUNARG_standard_validation"].data;  // deprecated
@@ -569,14 +570,14 @@ create_swapchain_and_image_views :: () -> bool {
     image_view_create_info := VkImageViewCreateInfo.{
         viewType = ._2D,
         format = swapchain_create_info.imageFormat,
-        subresourceRange = .{
+        subresourceRange = {
             aspectMask     = .COLOR_BIT,
             baseMipLevel   = 0,
             levelCount     = 1,
             baseArrayLayer = 0,
             layerCount     = 1,
         },
-        components = .{
+        components = {
             r = .IDENTITY,
             g = .IDENTITY,
             b = .IDENTITY,
@@ -584,7 +585,7 @@ create_swapchain_and_image_views :: () -> bool {
         }
     };
 
-    swapchain_image_views = NewArray(swapchain_images.count, VkImageView, initialized=false);
+    swapchain_image_views = NewArray(swapchain_images.count, VkImageView, initialize=false);
     for swapchain_images {
         image_view_create_info.image = it;
         VK_CHECK(vkCreateImageView(device, *image_view_create_info, null, *swapchain_image_views[it_index]));
@@ -688,7 +689,7 @@ create_graphics_pipeline :: () -> bool {
     
     descriptor_set_layout_create_info := VkDescriptorSetLayoutCreateInfo.{
         pBindings = VkDescriptorSetLayoutBinding.[
-            .{
+            {
                 binding            = 0,
                 descriptorType     = .UNIFORM_BUFFER,
                 descriptorCount    = 1,  // >1 for arrays, e.g. bone transform buffers
@@ -702,7 +703,7 @@ create_graphics_pipeline :: () -> bool {
     VK_CHECK(vkCreateDescriptorSetLayout(device, *descriptor_set_layout_create_info, null, *descriptor_set_layout));
 
     push_constant_ranges := VkPushConstantRange.[
-        .{
+        {
             // stageFlags = .VERTEX_BIT | .FRAGMENT_BIT,
             //offset     = u32,
             //size       = u32,
@@ -718,12 +719,12 @@ create_graphics_pipeline :: () -> bool {
 
     graphics_pipeline_create_info := VkGraphicsPipelineCreateInfo.{
         pStages = VkPipelineShaderStageCreateInfo.[
-            .{
+            {
                 stage  = .VERTEX_BIT,
                 module = shader_module,
                 pName  = "vertMain",
                 // pSpecializationInfo  // for shader constants; not used
-            }, .{
+            }, {
                 stage  = .FRAGMENT_BIT,
                 module = shader_module,
                 pName  = "fragMain",
@@ -732,9 +733,9 @@ create_graphics_pipeline :: () -> bool {
             stageCount = 2,  // ^MUST MATCH ARRAY^
             //-------------------------------------
         pVertexInputState = VkPipelineVertexInputStateCreateInfo.[
-            .{
+            {
                 pVertexBindingDescriptions = VkVertexInputBindingDescription.[
-                    .{
+                    {
                         binding = 0,
                         stride = size_of(Vertex),
                         inputRate = .VERTEX,  // or INSTANCE, if buffer contains 1 element per instance (e.g. xform matrices)
@@ -743,12 +744,12 @@ create_graphics_pipeline :: () -> bool {
                     vertexBindingDescriptionCount = 1,  // ^MUST MATCH ARRAY^
                     //--------------------------------------------------------
                 pVertexAttributeDescriptions = VkVertexInputAttributeDescription.[
-                    .{
+                    {
                         location = 0,
                         binding = 0,
                         format = .R32G32B32_SFLOAT,
                         offset = #run offset_of(Vertex, "position"),
-                    }, .{
+                    }, {
                         location = 1,
                         binding = 0,
                         format = .R32G32B32A32_SFLOAT,
@@ -759,19 +760,19 @@ create_graphics_pipeline :: () -> bool {
                     //----------------------------------------------------------
             }].data,
         pInputAssemblyState = VkPipelineInputAssemblyStateCreateInfo.[
-            .{
+            {
                 topology = .TRIANGLE_LIST,
             }].data,
         pTessellationState = null,
         pViewportState = VkPipelineViewportStateCreateInfo.[
             // note: we're using dynamic viewport/scissor, so no data is passed here
-            .{
+            {
                 viewportCount = 1,
                 scissorCount = 1,
             }].data,
         pRasterizationState = VkPipelineRasterizationStateCreateInfo.[
             // note: for shadow maps: depthClampEnable, depthBias*
-            .{
+            {
                 polygonMode = .FILL,       // .LINE for wireframe, but making this dynamic requires an extension. try using a barycentric wireframe shader instead. could be cool.
                 cullMode    = .BACK_BIT,   // cull backfaces
                 frontFace   = .CLOCKWISE,  // maybe i'll change this to CCW later.. hmm
@@ -780,22 +781,22 @@ create_graphics_pipeline :: () -> bool {
             }].data,
         pMultisampleState = VkPipelineMultisampleStateCreateInfo.[
             // todo: requires enabling a physical device feature, disabled for now
-            .{
+            {
                 rasterizationSamples  = ._1_BIT,
                 // sampleShadingEnable   = VK_FALSE,
             }].data,
         pDepthStencilState = VkPipelineDepthStencilStateCreateInfo.[
             // todo: configure depth-testing and depth buffers
-            .{
+            {
                 //depthTestEnable       = VkBool32,
             }].data,
         pColorBlendState = VkPipelineColorBlendStateCreateInfo.[
-            .{
+            {
                 pAttachments = VkPipelineColorBlendAttachmentState.[
                     // finalColor.rgb = (srcColorBlendFactor * newColor.rgb) <colorBlendOp> (dstColorBlendFactor * oldColor.rgb);
                     // finalColor.a   = (srcAlphaBlendFactor * newColor.a  ) <alphaBlendOp> (dstAlphaBlendFactor * oldColor.a  );
                     // finalColor     = finalColor & colorWriteMask;
-                    .{
+                    {
                         blendEnable         = VK_TRUE,
                         srcColorBlendFactor = .SRC_ALPHA,
                         dstColorBlendFactor = .ONE_MINUS_SRC_ALPHA,
@@ -811,7 +812,7 @@ create_graphics_pipeline :: () -> bool {
                 //blendConstants = [4] float,  // the CONSTANT blend color (when BlendFactor has CONSTANT in it), akin to glBlendColor(). not used.
             }].data,
         pDynamicState = VkPipelineDynamicStateCreateInfo.[
-            .{
+            {
                 pDynamicStates = VkDynamicState.[
                     .VIEWPORT,
                     .SCISSOR,
@@ -856,7 +857,7 @@ create_framebuffers :: () -> bool {
         layers          =  1,
     };
 
-    framebuffers = NewArray(swapchain_image_views.count, VkFramebuffer, initialized=false);
+    framebuffers = NewArray(swapchain_image_views.count, VkFramebuffer, initialize=false);
     for * framebuffers {
         attachments := VkImageView.[ swapchain_image_views[it_index] ];
         framebuffer_create_info.pAttachments = attachments.data;
@@ -894,8 +895,8 @@ create_command_pool_and_barriers :: () -> bool {
     VK_CHECK(vkCreateFence(device, *fence_create_info, null, *frame_fences[0]));
     VK_CHECK(vkCreateFence(device, *fence_create_info, null, *frame_fences[1]));
 
-    image_available_semaphores = NewArray(swapchain_images.count, VkSemaphore, initialized=false);
-    render_finished_semaphores = NewArray(swapchain_images.count, VkSemaphore, initialized=false);
+    image_available_semaphores = NewArray(swapchain_images.count, VkSemaphore, initialize=false);
+    render_finished_semaphores = NewArray(swapchain_images.count, VkSemaphore, initialize=false);
 
     semaphore_create_info: VkSemaphoreCreateInfo;
     for * image_available_semaphores {
@@ -1013,22 +1014,22 @@ copy_buffer :: (src: VkBuffer, dst: VkBuffer, size: s64) -> bool {
 create_vertex_buffer :: () -> bool {
     vertices := Vertex.[
         // floor
-        .{ position=.{-1.0, 0.0, -1.0}, color=.{0.3, 0.3, 0.4, 1.0} },
-        .{ position=.{ 1.0, 0.0, -1.0}, color=.{0.3, 0.3, 0.4, 1.0} },
-        .{ position=.{ 1.0, 0.0,  1.0}, color=.{0.3, 0.3, 0.4, 1.0} },
-        .{ position=.{-1.0, 0.0,  1.0}, color=.{0.3, 0.3, 0.4, 1.0} },
+        { position={-1.0, 0.0, -1.0}, color={0.3, 0.3, 0.4, 1.0} },
+        { position={ 1.0, 0.0, -1.0}, color={0.3, 0.3, 0.4, 1.0} },
+        { position={ 1.0, 0.0,  1.0}, color={0.3, 0.3, 0.4, 1.0} },
+        { position={-1.0, 0.0,  1.0}, color={0.3, 0.3, 0.4, 1.0} },
 
         // big square
-        .{ position=.{-0.5, 1.0, 0.5}, color=.{1.0, 0.0, 0.0, 1.0} },
-        .{ position=.{ 0.5, 1.0, 0.5}, color=.{0.0, 1.0, 0.0, 1.0} },
-        .{ position=.{ 0.5, 0.0, 0.5}, color=.{0.0, 0.0, 1.0, 1.0} },
-        .{ position=.{-0.5, 0.0, 0.5}, color=.{1.0, 1.0, 1.0, 1.0} },
+        { position={-0.5, 1.0, 0.5}, color={1.0, 0.0, 0.0, 1.0} },
+        { position={ 0.5, 1.0, 0.5}, color={0.0, 1.0, 0.0, 1.0} },
+        { position={ 0.5, 0.0, 0.5}, color={0.0, 0.0, 1.0, 1.0} },
+        { position={-0.5, 0.0, 0.5}, color={1.0, 1.0, 1.0, 1.0} },
 
         // closer small square
-        .{ position=.{-0.2, 0.5, 0.7}, color=.{0.6, 0.6, 0.6, 0.3} },
-        .{ position=.{ 0.2, 0.5, 0.7}, color=.{0.6, 0.6, 0.6, 0.3} },
-        .{ position=.{ 0.2, 0.0, 0.7}, color=.{0.6, 0.6, 0.6, 0.3} },
-        .{ position=.{-0.2, 0.0, 0.7}, color=.{0.6, 0.6, 0.6, 0.3} },
+        { position={-0.2, 0.5, 0.7}, color={0.6, 0.6, 0.6, 0.3} },
+        { position={ 0.2, 0.5, 0.7}, color={0.6, 0.6, 0.6, 0.3} },
+        { position={ 0.2, 0.0, 0.7}, color={0.6, 0.6, 0.6, 0.3} },
+        { position={-0.2, 0.0, 0.7}, color={0.6, 0.6, 0.6, 0.3} },
     ];
     buffer_size := size_of(type_of(vertices[0])) * vertices.count;
 
@@ -1123,18 +1124,20 @@ destroy_uniform_buffers :: () {
     for * uniform_buffers {
         vkDestroyBuffer(device, it.buffer, null);
         vkFreeMemory(device, it.memory, null);
-        it.* = .{};
+        it.* = {};
     }
 }
 
 create_descriptor_pool_and_sets :: () -> bool {
     descriptor_pool_create_info := VkDescriptorPoolCreateInfo.{
         maxSets = MAX_QUEUED_FRAMES,
-        poolSizeCount = 1,
-        pPoolSizes = VkDescriptorPoolSize.[.{
+        pPoolSizes = VkDescriptorPoolSize.[{
             type            = .UNIFORM_BUFFER,
             descriptorCount = MAX_QUEUED_FRAMES,
         }].data,
+        //----------------------------------------
+        poolSizeCount = 1,  // ^MUST MATCH ARRAY^
+        //----------------------------------------
     };
     VK_CHECK(vkCreateDescriptorPool(device, *descriptor_pool_create_info, null, *descriptor_pool));
 
@@ -1156,14 +1159,16 @@ create_descriptor_pool_and_sets :: () -> bool {
             dstSet           = it,
             dstBinding       = 0,
             dstArrayElement  = 0,
-            descriptorCount  = 1,
             descriptorType   = .UNIFORM_BUFFER,
             pBufferInfo      = VkDescriptorBufferInfo.[
-                .{
+                {
                     buffer = uniform_buffers[it_index].buffer,
                     offset = 0,
                     range  = size_of(Per_Frame_Data),
                 }].data,
+            //-------------------------------------------
+            descriptorCount  = 1,  // ^MUST MATCH ARRAY^
+            //-------------------------------------------
             // pImageInfo       = null,
             // pTexelBufferView = null,
         };
