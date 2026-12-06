@@ -1,4 +1,7 @@
 struct PerFrameData {
+    float2 window_size;
+    float time;  // seconds
+    float pad;
     float4x4 model = float4x4(
         1, 0, 0, 0,
         0, 1, 0, 0,
@@ -27,6 +30,8 @@ struct VertexInput {
     //float2 uv       : UV;
 };
 struct VertexOutput {
+    float2 window_size;
+    float time;
     float4 sv_position : SV_Position;
     float4 color;
 };
@@ -34,16 +39,25 @@ struct VertexOutput {
 [shader("vertex")]
 VertexOutput vertMain(VertexInput input) {
     VertexOutput output;
-    // output.sv_position = mul(perFrameData.model, float4(input.position, 1.0));
-    // output.sv_position = mul(perFrameData.view, mul(perFrameData.model, float4(input.position, 1.0)));
+    output.window_size = perFrameData.window_size;
+    output.time = perFrameData.time;
     output.sv_position = mul(perFrameData.proj, mul(perFrameData.view, mul(perFrameData.model, float4(input.position, 1.0))));
     output.color = input.color;
     return output;
 }
 
+float plot(float2 st, float thickness, float aspect_ratio) {
+    return smoothstep(1 * thickness, 0.0 * thickness, abs(aspect_ratio * st.y * 0.4 - st.x));
+}
+
+static const float SHINES_PER_SECOND = 2; // in Hz
+static const float SHINE_THICKNESS = 50;  // in pixels
+static const float SHINE_SPEED = 1.0;     // in window-widths-per-second
+
 [shader("fragment")]
-float4 fragMain(VertexOutput inVert) : SV_Target
+float4 fragMain(VertexOutput in) : SV_Target
 {
-    float4 color = inVert.color;
+    float4 color = in.color;
+    color.rgb += plot(in.sv_position.xy + float2(-fmod(in.time, SHINES_PER_SECOND)*in.window_size.x*SHINE_SPEED, 0), SHINE_THICKNESS, in.window_size.x/in.window_size.y);
     return color;
 }

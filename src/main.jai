@@ -80,6 +80,11 @@ index_buffer: VkBuffer;
 index_buffer_memory: VkDeviceMemory;
 
 Per_Frame_Data :: struct {
+    values: struct {
+        window_size: Vector2;
+        time: float;
+        pad: float;
+    };
     model: Matrix4;
     view: Matrix4;
     proj: Matrix4;
@@ -101,9 +106,9 @@ image_available_semaphores: [] VkSemaphore;
 render_finished_semaphores: [] VkSemaphore;
 
 Camera :: struct {
-    position : Vector3 = { 0.0, 0.5, 3.0 };
-    forward  : Vector3 = { 0.0, -0.2,-1.0 };
-    up       : Vector3 = { 0.0, 1.0, 0.0 };
+    position := Vector3.{ 0.0, 1.0, 3.0 };
+    forward  := Vector3.{ 0.0,-0.2,-1.0 };
+    up       := Vector3.{ 0.0, 1.0, 0.0 };
     speed    : float   = 10.0;
 }
 camera: Camera;
@@ -693,7 +698,7 @@ create_graphics_pipeline :: () -> bool {
                 binding            = 0,
                 descriptorType     = .UNIFORM_BUFFER,
                 descriptorCount    = 1,  // >1 for arrays, e.g. bone transform buffers
-                stageFlags         = .VERTEX_BIT,
+                stageFlags         = .VERTEX_BIT | .FRAGMENT_BIT,
                 //pImmutableSamplers = *VkSampler,  // "for image samplers"?
             }].data,
         //---------------------------------------
@@ -1071,10 +1076,6 @@ create_index_buffer :: () -> bool {
             indices[rect*rect_indices.count+index] = xx (rect_indices[index] + rect * 4);
         }
     }
-    for indices {
-        print("%, ", it);
-    }
-    print("\n");
     buffer_size := size_of(type_of(indices[0])) * indices.count;
 
     staging_buffer: VkBuffer;
@@ -1114,6 +1115,7 @@ create_uniform_buffers :: () -> bool {
         if !create_buffer(buffer_size, .UNIFORM_BUFFER_BIT, .HOST_VISIBLE_BIT | .HOST_COHERENT_BIT,
                 *it.buffer, *it.memory)
             return false;
+        log("Created uniform buffer: % (% bytes)", it.buffer, buffer_size);
         VK_CHECK(vkMapMemory(device, it.memory, 0, xx buffer_size, 0, *it.mapped));
     }
 
@@ -1208,6 +1210,10 @@ printed := false;
 
 update_per_frame_data :: (queued_frame_index: int) {
     per_frame_data: Per_Frame_Data;
+
+    per_frame_data.values.time = xx now;
+    per_frame_data.values.window_size.x = xx window_size.width;
+    per_frame_data.values.window_size.y = xx window_size.height;
 
     quat: Quaternion;
     set_from_axis_and_angle(*quat, Vector3.{ 0, 1, 0 }, xx now * to_radians(90));
