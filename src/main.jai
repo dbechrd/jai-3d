@@ -74,6 +74,119 @@ Vertex :: struct {
     position: Vector3;
     color: Vector4;
 };
+// vertex_pool
+//   static vertices
+//     mesh 1
+//     mesh 2
+//   dynamic vertices
+//     mesh 1
+//     mesh 2
+Pool_Type :: enum {
+    STATIC;
+    DYNAMIC;
+    Count;
+}
+Vertex_Data :: struct {
+    vertex_pools:   [Pool_Type.Count][..] Vertex;
+    vertex_offsets: [Pool_Type.Count] int;
+
+    index_pools:   [Pool_Type.Count][..] u16;
+    index_offsets: [Pool_Type.Count] int;
+}
+vertex_data: Vertex_Data;
+
+init :: (vertex_data: *Vertex_Data) {
+    array_reserve(*vertex_data.vertex_pools[Pool_Type.STATIC ], 18); //1024);
+    array_reserve(*vertex_data.vertex_pools[Pool_Type.DYNAMIC], 18); //1024);
+    array_reserve(*vertex_data.index_pools [Pool_Type.STATIC ], 18); //1024);
+    array_reserve(*vertex_data.index_pools [Pool_Type.DYNAMIC], 18); //1024);
+
+    vertex_offset := 0;
+    for vertex_data.vertex_pools {
+        vertex_data.vertex_offsets[it_index] = vertex_offset;
+        vertex_offset += it.allocated;
+    }
+
+    index_offset := 0;
+    for vertex_data.index_pools {
+        vertex_data.index_offsets[it_index] = index_offset;
+        index_offset += it.allocated;
+    }
+
+    dont_resize :: (mode: Allocator_Mode, size: s64, old_size: s64, old_memory: *void, allocator_data: *void) -> *void {
+        // The reason we cannot let this resize is because then the GPU buffer will be the wrong size
+        // and I'm too lazy to try to figure out how to dynamically recreate those buffers atm.
+        log_error("Statically allocated pool tried to resize. Make it bigger!");
+        exit(-1);
+        return null;
+    }
+    a := Allocator.{ proc = dont_resize };
+    vertex_data.vertex_pools[Pool_Type.STATIC ].allocator = a;
+    vertex_data.vertex_pools[Pool_Type.DYNAMIC].allocator = a;
+    vertex_data.index_pools [Pool_Type.STATIC ].allocator = a;
+    vertex_data.index_pools [Pool_Type.DYNAMIC].allocator = a;
+}
+
+reset_dynamic_vertex_data :: () {
+    array_reset_keeping_memory(*vertex_data.vertex_pools[Pool_Type.DYNAMIC]);
+    array_reset_keeping_memory(*vertex_data.index_pools[Pool_Type.DYNAMIC]);
+}
+
+push_quad :: (pool_type: Pool_Type, p0: Vector3, p1: Vector3, p2: Vector3, p3: Vector3, c0: Vector4, c1: Vector4, c2: Vector4, c3: Vector4) {
+    vertex_array := *vertex_data.vertex_pools[pool_type];
+    index_array  := *vertex_data.index_pools[pool_type];
+
+    array_add(vertex_array, {p0, c0}, {p1, c1}, {p2, c2}, {p3, c3});
+
+    base := index_array.count/6*4;
+    indices := u16.[0, 1, 2, 2, 3, 0];
+    for * indices {
+        it.* += xx base;
+    }
+    array_add(index_array, ..indices);
+}
+
+push_static_mesh_data :: () {
+    // floor
+    push_quad(.STATIC, {-1.0, 0.0, -1.0},
+                       { 1.0, 0.0, -1.0},
+                       { 1.0, 0.0,  1.0},
+                       {-1.0, 0.0,  1.0},
+                       {0.3, 0.3, 0.4, 1.0},
+                       {0.3, 0.3, 0.4, 1.0},
+                       {0.3, 0.3, 0.4, 1.0},
+                       {0.3, 0.3, 0.4, 1.0});
+
+    // big square
+    push_quad(.STATIC, {-0.5, 1.0, 0.5},
+                       { 0.5, 1.0, 0.5},
+                       { 0.5, 0.0, 0.5},
+                       {-0.5, 0.0, 0.5},
+                       {1.0, 0.0, 0.0, 1.0},
+                       {0.0, 1.0, 0.0, 1.0},
+                       {0.0, 0.0, 1.0, 1.0},
+                       {1.0, 1.0, 1.0, 1.0});
+
+    // closer small square
+    push_quad(.STATIC, {-0.2, 0.5, 0.7},
+                       { 0.2, 0.5, 0.7},
+                       { 0.2, 0.0, 0.7},
+                       {-0.2, 0.0, 0.7},
+                       {0.6, 0.6, 0.6, 0.3},
+                       {0.6, 0.6, 0.6, 0.3},
+                       {0.6, 0.6, 0.6, 0.3},
+                       {0.6, 0.6, 0.6, 0.3});
+
+    push_quad(.DYNAMIC, {-1.0, 0.1, -1.0},
+                        { 1.0, 0.1, -1.0},
+                        { 1.0, 0.1,  1.0},
+                        {-1.0, 0.1,  1.0},
+                        {0.7, 0.3, 0.4, 1.0},
+                        {0.7, 0.3, 0.4, 1.0},
+                        {0.7, 0.3, 0.4, 1.0},
+                        {0.7, 0.3, 0.4, 1.0});
+}
+
 vertex_buffer: VkBuffer;
 vertex_buffer_memory: VkDeviceMemory;
 index_buffer: VkBuffer;
@@ -109,7 +222,7 @@ Camera :: struct {
     position := Vector3.{ 0.0, 1.0, 3.0 };
     forward  := Vector3.{ 0.0,-0.2,-1.0 };
     up       := Vector3.{ 0.0, 1.0, 0.0 };
-    speed    : float   = 10.0;
+    speed    : float = 10.0;
 }
 camera: Camera;
 
@@ -170,10 +283,13 @@ main :: () {
     if !create_framebuffers() return;
     defer destroy_framebuffers();
 
-    if !create_command_pool_and_barriers() return; 
+    if !create_command_pool_and_barriers() return;
     defer destroy_command_pool_and_barriers();
 
     // TODO: One big buffer
+    init(*vertex_data);
+    push_static_mesh_data();
+
     if !create_vertex_buffer() return;
     defer destroy_vertex_buffer();
 
@@ -243,12 +359,22 @@ main :: () {
         if input_cmd.down    then camera.position -= camera.up * camera.speed * delta_time;
         if input_cmd.up      then camera.position += camera.up * camera.speed * delta_time;
 
+        // push_quad(.DYNAMIC, {-1.0, 0.1, -1.0},
+        //                     { 1.0, 0.1, -1.0},
+        //                     { 1.0, 0.1,  1.0},
+        //                     {-1.0, 0.1,  1.0},
+        //                     {0.7, 0.3, 0.4, 1.0},
+        //                     {0.7, 0.3, 0.4, 1.0},
+        //                     {0.7, 0.3, 0.4, 1.0},
+        //                     {0.7, 0.3, 0.4, 1.0});
+
         if !window_minimized && window_size.width && window_size.height {
             if !draw_frame(device) break;
         } else {
             sleep_milliseconds(1);
         }
 
+        // reset_dynamic_vertex_data();
         reset_temporary_storage();
     }
 }
@@ -352,6 +478,7 @@ create_instance :: () -> bool {
     array_add(*extensions, VK_KHR_SURFACE_EXTENSION_NAME.data);
     #if DEBUG {
         array_add(*extensions, VK_EXT_DEBUG_REPORT_EXTENSION_NAME.data);
+        array_add(*extensions, VK_EXT_DEBUG_UTILS_EXTENSION_NAME.data);
     }
     #if OS == .WINDOWS {
         array_add(*extensions, VK_KHR_WIN32_SURFACE_EXTENSION_NAME.data);
@@ -375,9 +502,23 @@ create_instance :: () -> bool {
         debug_create_info.ppEnabledLayerNames = *u8.["VK_LAYER_KHRONOS_validation"].data;
 
         result := vkCreateInstance(*debug_create_info, null, *instance);
-
         if result == .SUCCESS {
-            vkCreateDebugReportCallbackEXT := vkGetInstanceProcAddr(instance, "vkCreateDebugReportCallbackEXT").(PFN_vkCreateDebugReportCallbackEXT);
+            vkCreateDebugReportCallbackEXT = xx vkGetInstanceProcAddr(instance, "vkCreateDebugReportCallbackEXT");
+            vkDestroyDebugReportCallbackEXT = xx vkGetInstanceProcAddr(instance, "vkDestroyDebugReportCallbackEXT");
+
+            // TODO: Use VkDebugUtilsMessengerCallbackDataEXT new thing instead of both extensions
+            vkCmdBeginDebugUtilsLabelEXT = xx vkGetInstanceProcAddr(instance, "vkCmdBeginDebugUtilsLabelEXT");
+            vkCmdEndDebugUtilsLabelEXT = xx vkGetInstanceProcAddr(instance, "vkCmdEndDebugUtilsLabelEXT");
+            vkCmdInsertDebugUtilsLabelEXT = xx vkGetInstanceProcAddr(instance, "vkCmdInsertDebugUtilsLabelEXT");
+            vkCreateDebugUtilsMessengerEXT = xx vkGetInstanceProcAddr(instance, "vkCreateDebugUtilsMessengerEXT");
+            vkDestroyDebugUtilsMessengerEXT = xx vkGetInstanceProcAddr(instance, "vkDestroyDebugUtilsMessengerEXT");
+            vkQueueBeginDebugUtilsLabelEXT = xx vkGetInstanceProcAddr(instance, "vkQueueBeginDebugUtilsLabelEXT");
+            vkQueueEndDebugUtilsLabelEXT = xx vkGetInstanceProcAddr(instance, "vkQueueEndDebugUtilsLabelEXT");
+            vkQueueInsertDebugUtilsLabelEXT = xx vkGetInstanceProcAddr(instance, "vkQueueInsertDebugUtilsLabelEXT");
+            vkSetDebugUtilsObjectNameEXT = xx vkGetInstanceProcAddr(instance, "vkSetDebugUtilsObjectNameEXT");
+            vkSetDebugUtilsObjectTagEXT = xx vkGetInstanceProcAddr(instance, "vkSetDebugUtilsObjectTagEXT");
+            vkSubmitDebugUtilsMessageEXT = xx vkGetInstanceProcAddr(instance, "vkSubmitDebugUtilsMessageEXT");
+
             if vkCreateDebugReportCallbackEXT {
                 debug_callback_create_info := VkDebugReportCallbackCreateInfoEXT.{
                     flags = .ERROR_BIT_EXT
@@ -406,7 +547,6 @@ create_instance :: () -> bool {
 destroy_instance :: () {
     #if DEBUG {
         if debug_callback_handle {
-            vkDestroyDebugReportCallbackEXT := vkGetInstanceProcAddr(instance, "vkDestroyDebugReportCallbackEXT").(PFN_vkDestroyDebugReportCallbackEXT);
             if vkDestroyDebugReportCallbackEXT {
                 vkDestroyDebugReportCallbackEXT(instance, debug_callback_handle, null);
             }
@@ -496,8 +636,14 @@ create_device :: () -> bool {
     };
 
     VK_CHECK(vkCreateDevice(physical_device, *device_create_info, null, *device));
-
     vkGetDeviceQueue(device, queue_family_index, queueIndex=0, *queue);
+
+    // NOTE: We need a valid device because we can call set_object_name, that's why these are all here.
+    set_object_name(instance, "Instance");
+    set_object_name(surface, "Surface");
+    set_object_name(physical_device, "Physical Device");
+    set_object_name(device, "Device");
+    set_object_name(queue, "Device Queue");
     return true;
 }
 
@@ -566,6 +712,7 @@ create_swapchain_and_image_views :: () -> bool {
      // oldSwapchain     = VkSwapchainKHR,  // todo: use this to allow recreating swapchain without interrupting rendering
     };
     VK_CHECK(vkCreateSwapchainKHR(device, *swapchain_create_info, null, *swapchain));
+    set_object_name(swapchain, "Swapchain");
 
     swapchain_images, result = vkGetSwapchainImagesKHR(device, swapchain);
     VK_CHECK(result, "GetSwapchainImagesKHR");
@@ -594,6 +741,8 @@ create_swapchain_and_image_views :: () -> bool {
     for swapchain_images {
         image_view_create_info.image = it;
         VK_CHECK(vkCreateImageView(device, *image_view_create_info, null, *swapchain_image_views[it_index]));
+        set_object_name(it, tprint("Swapchain Image #%", it_index));
+        set_object_name(swapchain_image_views[it_index], tprint("Swapchain Image View #%", it_index));
         log("Created swapchain_image_view #%: %", it_index, swapchain_image_views[it_index]);
     }
 
@@ -660,6 +809,7 @@ create_render_pass :: () -> success: bool {
         pDependencies   = *subpass_dependency,
     };
     VK_CHECK(vkCreateRenderPass(device, *render_pass_create_info, null, *render_pass));
+    set_object_name(render_pass, "Render Pass");
 
     log("Created render_pass: %", render_pass);
     return true;
@@ -684,6 +834,7 @@ create_shader_module :: (filepath: string) -> success: bool, result: VkShaderMod
 
     shader_module: VkShaderModule;
     VK_CHECK(vkCreateShaderModule(device, *shader_module_create_info, null, *shader_module));
+    set_object_name(shader_module, tprint("Shader Module (%)", filepath));
     return true, shader_module;
 }
 
@@ -691,7 +842,7 @@ create_graphics_pipeline :: () -> bool {
     success, shader_module := create_shader_module("assets/shaders/shader.spv");
     if !success return false;
     defer vkDestroyShaderModule(device, shader_module, null);
-    
+
     descriptor_set_layout_create_info := VkDescriptorSetLayoutCreateInfo.{
         pBindings = VkDescriptorSetLayoutBinding.[
             {
@@ -706,6 +857,7 @@ create_graphics_pipeline :: () -> bool {
         //---------------------------------------
     };
     VK_CHECK(vkCreateDescriptorSetLayout(device, *descriptor_set_layout_create_info, null, *descriptor_set_layout));
+    set_object_name(descriptor_set_layout, "Descriptor Set Layout");
 
     push_constant_ranges := VkPushConstantRange.[
         {
@@ -721,6 +873,7 @@ create_graphics_pipeline :: () -> bool {
         // pPushConstantRanges    = push_constant_ranges.data,
     };
     VK_CHECK(vkCreatePipelineLayout(device, *pipeline_layout_create_info, null, *pipeline_layout));
+    set_object_name(pipeline_layout, "Pipeline Layout");
 
     graphics_pipeline_create_info := VkGraphicsPipelineCreateInfo.{
         pStages = VkPipelineShaderStageCreateInfo.[
@@ -830,7 +983,7 @@ create_graphics_pipeline :: () -> bool {
         layout = pipeline_layout,
         renderPass = render_pass,
         subpass = 0,
-        // basePipelineHandle = VkPipeline, 
+        // basePipelineHandle = VkPipeline,
         // basePipelineIndex  = s32,
         // pNext = *PipelineRenderingCreateInfo,  // for dynamic rendering, we would do this
     };
@@ -839,6 +992,7 @@ create_graphics_pipeline :: () -> bool {
     // vkCreatePipelineCache()
     pipeline_cache := null;
     VK_CHECK(vkCreateGraphicsPipelines(device, pipeline_cache, 1, *graphics_pipeline_create_info, null, *graphics_pipeline));
+    set_object_name(graphics_pipeline, "Graphics Pipeline");
 
     return true;
 }
@@ -867,6 +1021,7 @@ create_framebuffers :: () -> bool {
         attachments := VkImageView.[ swapchain_image_views[it_index] ];
         framebuffer_create_info.pAttachments = attachments.data;
         VK_CHECK(vkCreateFramebuffer(device, *framebuffer_create_info, null, it));
+        set_object_name(it.*, tprint("Framebuffer #%", it_index));
         log("Created framebuffer: %", it.*);
     }
 
@@ -886,6 +1041,7 @@ create_command_pool_and_barriers :: () -> bool {
         queueFamilyIndex = queue_family_index,
     };
     VK_CHECK(vkCreateCommandPool(device, *command_pool_create_info, null, *command_pool));
+    set_object_name(command_pool, "Command Pool");
 
     command_buffer_allocate_info := VkCommandBufferAllocateInfo.{
         commandPool        = command_pool,
@@ -893,12 +1049,17 @@ create_command_pool_and_barriers :: () -> bool {
         commandBufferCount = MAX_QUEUED_FRAMES,
     };
     VK_CHECK(vkAllocateCommandBuffers(device, *command_buffer_allocate_info, command_buffers.data));
+    for command_buffers {
+        set_object_name(it, tprint("Command Buffer #%", it_index));
+    }
 
     fence_create_info := VkFenceCreateInfo.{
         flags = .SIGNALED_BIT,  // start it signaled so that the first frame block on a non-existent previous frame
     };
     VK_CHECK(vkCreateFence(device, *fence_create_info, null, *frame_fences[0]));
+    set_object_name(frame_fences[0], "Frame Fence #0");
     VK_CHECK(vkCreateFence(device, *fence_create_info, null, *frame_fences[1]));
+    set_object_name(frame_fences[1], "Frame Fence #1");
 
     image_available_semaphores = NewArray(swapchain_images.count, VkSemaphore, initialize=false);
     render_finished_semaphores = NewArray(swapchain_images.count, VkSemaphore, initialize=false);
@@ -906,10 +1067,12 @@ create_command_pool_and_barriers :: () -> bool {
     semaphore_create_info: VkSemaphoreCreateInfo;
     for * image_available_semaphores {
         VK_CHECK(vkCreateSemaphore(device, *semaphore_create_info, null, it));
+        set_object_name(it.*, tprint("Image Available Sempahore #%", it_index));
         log("Created image_available_semaphore #%: %", it_index, it.*);
     }
     for * render_finished_semaphores {
         VK_CHECK(vkCreateSemaphore(device, *semaphore_create_info, null, it));
+        set_object_name(it.*, tprint("Render Finished Sempahore #%", it_index));
         log("Created render_finished_semaphore #%: %", it_index, it.*);
     }
 
@@ -921,7 +1084,7 @@ destroy_command_pool_and_barriers :: () {
         vkDestroyFence(device, it.*, null);
         it.* = null;
     }
-    
+
     for image_available_semaphores {
         vkDestroySemaphore(device, it, null);
     }
@@ -952,7 +1115,7 @@ find_memory_type :: (type_filter: u32, desired_properties: VkMemoryPropertyFlags
 }
 
 // NOTE: If returns false, caller is responsible for ensuring buffer/buffer_memory are freed
-create_buffer :: (size: s64, usage: VkBufferUsageFlags, properties: VkMemoryPropertyFlags, buffer: *VkBuffer, buffer_memory: *VkDeviceMemory, loc := #caller_location) -> bool {
+create_buffer :: (debug_name: string, size: s64, usage: VkBufferUsageFlags, properties: VkMemoryPropertyFlags, buffer: *VkBuffer, buffer_memory: *VkDeviceMemory, loc := #caller_location) -> bool {
     buffer_create_info := VkBufferCreateInfo.{
         size = xx size,
         usage = usage,
@@ -961,10 +1124,11 @@ create_buffer :: (size: s64, usage: VkBufferUsageFlags, properties: VkMemoryProp
      // pQueueFamilyIndices = *u32,
     };
     VK_CHECK(vkCreateBuffer(device, *buffer_create_info, null, buffer), loc=loc);
+    set_object_name(buffer.*, debug_name);
 
     memory_requirements: VkMemoryRequirements;
     vkGetBufferMemoryRequirements(device, buffer.*, *memory_requirements);
-    
+
     // NOTE: HOST_COHERENT_BIT maybe hurt performance, but we're going to replace this soon anyways.
     memory_found, memory_type_index := find_memory_type(memory_requirements.memoryTypeBits, properties, loc=loc);
     if !memory_found return false;
@@ -974,6 +1138,7 @@ create_buffer :: (size: s64, usage: VkBufferUsageFlags, properties: VkMemoryProp
         memoryTypeIndex = memory_type_index,
     };
     VK_CHECK(vkAllocateMemory(device, *memory_alloc_info, null, buffer_memory));
+    set_object_name(buffer_memory.*, tprint("% Memory", debug_name));
     VK_CHECK(vkBindBufferMemory(device, buffer.*, buffer_memory.*, 0), loc=loc);
 
     return true;
@@ -1017,42 +1182,33 @@ copy_buffer :: (src: VkBuffer, dst: VkBuffer, size: s64) -> bool {
 }
 
 create_vertex_buffer :: () -> bool {
-    vertices := Vertex.[
-        // floor
-        { position={-1.0, 0.0, -1.0}, color={0.3, 0.3, 0.4, 1.0} },
-        { position={ 1.0, 0.0, -1.0}, color={0.3, 0.3, 0.4, 1.0} },
-        { position={ 1.0, 0.0,  1.0}, color={0.3, 0.3, 0.4, 1.0} },
-        { position={-1.0, 0.0,  1.0}, color={0.3, 0.3, 0.4, 1.0} },
-
-        // big square
-        { position={-0.5, 1.0, 0.5}, color={1.0, 0.0, 0.0, 1.0} },
-        { position={ 0.5, 1.0, 0.5}, color={0.0, 1.0, 0.0, 1.0} },
-        { position={ 0.5, 0.0, 0.5}, color={0.0, 0.0, 1.0, 1.0} },
-        { position={-0.5, 0.0, 0.5}, color={1.0, 1.0, 1.0, 1.0} },
-
-        // closer small square
-        { position={-0.2, 0.5, 0.7}, color={0.6, 0.6, 0.6, 0.3} },
-        { position={ 0.2, 0.5, 0.7}, color={0.6, 0.6, 0.6, 0.3} },
-        { position={ 0.2, 0.0, 0.7}, color={0.6, 0.6, 0.6, 0.3} },
-        { position={-0.2, 0.0, 0.7}, color={0.6, 0.6, 0.6, 0.3} },
-    ];
-    buffer_size := size_of(type_of(vertices[0])) * vertices.count;
+    buffer_size := 0;
+    for vertex_data.vertex_pools {
+        buffer_size += it.allocated;
+    }
+    buffer_size *= size_of(Vertex);
 
     staging_buffer: VkBuffer;
     staging_buffer_memory: VkDeviceMemory;
     defer vkDestroyBuffer(device, staging_buffer, null);
     defer vkFreeMemory(device, staging_buffer_memory, null);
-    if !create_buffer(buffer_size,
+    if !create_buffer("Vertex Buffer (staging)", buffer_size,
             .TRANSFER_SRC_BIT,
             .HOST_VISIBLE_BIT | .HOST_COHERENT_BIT, *staging_buffer, *staging_buffer_memory)
         return false;
 
-    data: *void;
-    VK_CHECK(vkMapMemory(device, staging_buffer_memory, 0, xx buffer_size, 0, *data));
-    memcpy(data, vertices.data, buffer_size);
+    buffer_memory: *void;
+    VK_CHECK(vkMapMemory(device, staging_buffer_memory, 0, xx buffer_size, 0, *buffer_memory));
+    pool_offset := 0;
+    for vertex_data.vertex_pools {
+        pool_size := it.allocated * size_of(Vertex);
+        pool_in_use := it.count * size_of(Vertex);
+        memcpy(buffer_memory + pool_offset, it.data, pool_in_use);
+        pool_offset += pool_size;
+    }
     vkUnmapMemory(device, staging_buffer_memory);
 
-    if !create_buffer(xx buffer_size,
+    if !create_buffer("Vertex Buffer", xx buffer_size,
             .TRANSFER_DST_BIT | .VERTEX_BUFFER_BIT,
             .DEVICE_LOCAL_BIT, *vertex_buffer, *vertex_buffer_memory)
         return false;
@@ -1069,30 +1225,33 @@ destroy_vertex_buffer :: () {
 }
 
 create_index_buffer :: () -> bool {
-    rect_indices := u16.[0, 1, 2, 2, 3, 0];
-    indices: [6*3] u16;
-    for rect: 0..(indices.count/rect_indices.count)-1 {
-        for index: 0..rect_indices.count-1 {
-            indices[rect*rect_indices.count+index] = xx (rect_indices[index] + rect * 4);
-        }
+    buffer_size := 0;
+    for vertex_data.index_pools {
+        buffer_size += it.allocated;
     }
-    buffer_size := size_of(type_of(indices[0])) * indices.count;
+    buffer_size *= size_of(u16);
 
     staging_buffer: VkBuffer;
     staging_buffer_memory: VkDeviceMemory;
     defer vkDestroyBuffer(device, staging_buffer, null);
     defer vkFreeMemory(device, staging_buffer_memory, null);
-    if !create_buffer(buffer_size,
+    if !create_buffer("Index Buffer (staging)", buffer_size,
             .TRANSFER_SRC_BIT,
             .HOST_VISIBLE_BIT | .HOST_COHERENT_BIT, *staging_buffer, *staging_buffer_memory)
         return false;
 
-    data: *void;
-    VK_CHECK(vkMapMemory(device, staging_buffer_memory, 0, xx buffer_size, 0, *data));
-    memcpy(data, indices.data, buffer_size);
+    buffer_memory: *void;
+    VK_CHECK(vkMapMemory(device, staging_buffer_memory, 0, xx buffer_size, 0, *buffer_memory));
+    pool_offset := 0;
+    for vertex_data.index_pools {
+        pool_size := it.allocated * size_of(u16);
+        pool_in_use := it.count * size_of(u16);
+        memcpy(buffer_memory + pool_offset, it.data, pool_in_use);
+        pool_offset += pool_size;
+    }
     vkUnmapMemory(device, staging_buffer_memory);
 
-    if !create_buffer(xx buffer_size,
+    if !create_buffer("Index Buffer", xx buffer_size,
             .TRANSFER_DST_BIT | .INDEX_BUFFER_BIT,
             .DEVICE_LOCAL_BIT, *index_buffer, *index_buffer_memory)
         return false;
@@ -1112,7 +1271,7 @@ create_uniform_buffers :: () -> bool {
     buffer_size := size_of(Per_Frame_Data);
 
     for uniform_buffers {
-        if !create_buffer(buffer_size, .UNIFORM_BUFFER_BIT, .HOST_VISIBLE_BIT | .HOST_COHERENT_BIT,
+        if !create_buffer("Uniform Buffer", buffer_size, .UNIFORM_BUFFER_BIT, .HOST_VISIBLE_BIT | .HOST_COHERENT_BIT,
                 *it.buffer, *it.memory)
             return false;
         log("Created uniform buffer: % (% bytes)", it.buffer, buffer_size);
@@ -1142,6 +1301,7 @@ create_descriptor_pool_and_sets :: () -> bool {
         //----------------------------------------
     };
     VK_CHECK(vkCreateDescriptorPool(device, *descriptor_pool_create_info, null, *descriptor_pool));
+    set_object_name(descriptor_pool, "Descriptor Pool");
 
     // we need N copies of the layout.. -_-
     descriptor_set_layouts: [MAX_QUEUED_FRAMES] VkDescriptorSetLayout;
@@ -1155,6 +1315,9 @@ create_descriptor_pool_and_sets :: () -> bool {
         pSetLayouts = descriptor_set_layouts.data,
     };
     VK_CHECK(vkAllocateDescriptorSets(device, *descriptor_set_allocate_info, descriptor_sets.data));
+    for descriptor_sets {
+        set_object_name(it, tprint("Descriptor Set #%", it_index));
+    }
 
     for descriptor_sets {
         write_descriptor_set := VkWriteDescriptorSet.{
@@ -1251,7 +1414,7 @@ draw_frame :: (device: VkDevice) -> bool {
     queued_frame_index := frame_index % MAX_QUEUED_FRAMES;
     swapchain_image_semaphore_index := frame_index % swapchain_images.count;
     frame_index += 1;
-    
+
     VK_CHECK(vkWaitForFences(device, 1, *frame_fences[queued_frame_index], VK_TRUE, U64_MAX));
 
     swapchain_image_index: u32;
@@ -1284,6 +1447,7 @@ draw_frame :: (device: VkDevice) -> bool {
         flags = .ONE_TIME_SUBMIT_BIT  // will be immediately reused after submission (due to double/triple buffering)
     };
     VK_CHECK(vkBeginCommandBuffer(command_buffer, *begin_info));
+    set_object_name(command_buffer, tprint("Command Buffer #%", queued_frame_index));  // implicit reset clears the name.. -_-
 
     // // Clear frame.
     // subresource_range := VkImageSubresourceRange.{
@@ -1352,8 +1516,8 @@ draw_frame :: (device: VkDevice) -> bool {
         vkCmdBindDescriptorSets(command_buffer, .GRAPHICS, pipeline_layout, 0, 1, *descriptor_sets[queued_frame_index], 0, null);
         vkCmdBindVertexBuffers(command_buffer, 0, 1, *vertex_buffer, VkDeviceSize.[xx 0].data);
         vkCmdBindIndexBuffer(command_buffer, index_buffer, 0, .UINT16);
-        // vkCmdDraw(command_buffer, 3, 1, 0, 0);
-        vkCmdDrawIndexed(command_buffer, 6*3, 1, 0, 0, 0);
+        vkCmdDrawIndexed(command_buffer, xx vertex_data.index_pools[Pool_Type.STATIC].count, 1, 0, 0, 0);
+        vkCmdDrawIndexed(command_buffer, xx vertex_data.index_pools[Pool_Type.DYNAMIC].count, 1, xx vertex_data.index_offsets[Pool_Type.DYNAMIC], xx vertex_data.vertex_offsets[Pool_Type.DYNAMIC], 0);
     }
     vkCmdEndRenderPass(command_buffer);
 
@@ -1471,3 +1635,56 @@ my_math_struct_printer :: (builder: *String_Builder, any: Any, user_data: *void)
 
     return false;
 }
+
+vkCreateDebugReportCallbackEXT: PFN_vkCreateDebugReportCallbackEXT;
+vkDestroyDebugReportCallbackEXT: PFN_vkDestroyDebugReportCallbackEXT;
+
+vkCmdBeginDebugUtilsLabelEXT: PFN_vkCmdBeginDebugUtilsLabelEXT;
+vkCmdEndDebugUtilsLabelEXT: PFN_vkCmdEndDebugUtilsLabelEXT;
+vkCmdInsertDebugUtilsLabelEXT: PFN_vkCmdInsertDebugUtilsLabelEXT;
+vkCreateDebugUtilsMessengerEXT: PFN_vkCreateDebugUtilsMessengerEXT;
+vkDestroyDebugUtilsMessengerEXT: PFN_vkDestroyDebugUtilsMessengerEXT;
+vkQueueBeginDebugUtilsLabelEXT: PFN_vkQueueBeginDebugUtilsLabelEXT;
+vkQueueEndDebugUtilsLabelEXT: PFN_vkQueueEndDebugUtilsLabelEXT;
+vkQueueInsertDebugUtilsLabelEXT: PFN_vkQueueInsertDebugUtilsLabelEXT;
+vkSetDebugUtilsObjectNameEXT: PFN_vkSetDebugUtilsObjectNameEXT;
+vkSetDebugUtilsObjectTagEXT: PFN_vkSetDebugUtilsObjectTagEXT;
+vkSubmitDebugUtilsMessageEXT: PFN_vkSubmitDebugUtilsMessageEXT;
+
+_set_object_name_helper :: (object_type: VkObjectType) #expand {
+    assert(device != null);
+    if vkSetDebugUtilsObjectNameEXT {
+        name := tprint("@ %", `name);
+        result := vkSetDebugUtilsObjectNameEXT(device, VkDebugUtilsObjectNameInfoEXT.[{ objectType=object_type, objectHandle=xx `object, pObjectName=name.data }].data);
+        // if result != .SUCCESS {
+        //     log_error("set_object_name failed for object_type: %", object_type);
+        // }
+    }
+}
+set_object_name :: inline (object: VkInstance           , name: string) { #if DEBUG { _set_object_name_helper(.INSTANCE             ); } }
+set_object_name :: inline (object: VkPhysicalDevice     , name: string) { #if DEBUG { _set_object_name_helper(.PHYSICAL_DEVICE      ); } }
+set_object_name :: inline (object: VkDevice             , name: string) { #if DEBUG { _set_object_name_helper(.DEVICE               ); } }
+set_object_name :: inline (object: VkQueue              , name: string) { #if DEBUG { _set_object_name_helper(.QUEUE                ); } }
+set_object_name :: inline (object: VkSemaphore          , name: string) { #if DEBUG { _set_object_name_helper(.SEMAPHORE            ); } }
+set_object_name :: inline (object: VkCommandBuffer      , name: string) { #if DEBUG { _set_object_name_helper(.COMMAND_BUFFER       ); } }
+set_object_name :: inline (object: VkFence              , name: string) { #if DEBUG { _set_object_name_helper(.FENCE                ); } }
+set_object_name :: inline (object: VkDeviceMemory       , name: string) { #if DEBUG { _set_object_name_helper(.DEVICE_MEMORY        ); } }
+set_object_name :: inline (object: VkBuffer             , name: string) { #if DEBUG { _set_object_name_helper(.BUFFER               ); } }
+set_object_name :: inline (object: VkImage              , name: string) { #if DEBUG { _set_object_name_helper(.IMAGE                ); } }
+set_object_name :: inline (object: VkEvent              , name: string) { #if DEBUG { _set_object_name_helper(.EVENT                ); } }
+set_object_name :: inline (object: VkQueryPool          , name: string) { #if DEBUG { _set_object_name_helper(.QUERY_POOL           ); } }
+set_object_name :: inline (object: VkBufferView         , name: string) { #if DEBUG { _set_object_name_helper(.BUFFER_VIEW          ); } }
+set_object_name :: inline (object: VkImageView          , name: string) { #if DEBUG { _set_object_name_helper(.IMAGE_VIEW           ); } }
+set_object_name :: inline (object: VkShaderModule       , name: string) { #if DEBUG { _set_object_name_helper(.SHADER_MODULE        ); } }
+set_object_name :: inline (object: VkPipelineCache      , name: string) { #if DEBUG { _set_object_name_helper(.PIPELINE_CACHE       ); } }
+set_object_name :: inline (object: VkPipelineLayout     , name: string) { #if DEBUG { _set_object_name_helper(.PIPELINE_LAYOUT      ); } }
+set_object_name :: inline (object: VkRenderPass         , name: string) { #if DEBUG { _set_object_name_helper(.RENDER_PASS          ); } }
+set_object_name :: inline (object: VkPipeline           , name: string) { #if DEBUG { _set_object_name_helper(.PIPELINE             ); } }
+set_object_name :: inline (object: VkDescriptorSetLayout, name: string) { #if DEBUG { _set_object_name_helper(.DESCRIPTOR_SET_LAYOUT); } }
+set_object_name :: inline (object: VkSampler            , name: string) { #if DEBUG { _set_object_name_helper(.SAMPLER              ); } }
+set_object_name :: inline (object: VkDescriptorPool     , name: string) { #if DEBUG { _set_object_name_helper(.DESCRIPTOR_POOL      ); } }
+set_object_name :: inline (object: VkDescriptorSet      , name: string) { #if DEBUG { _set_object_name_helper(.DESCRIPTOR_SET       ); } }
+set_object_name :: inline (object: VkFramebuffer        , name: string) { #if DEBUG { _set_object_name_helper(.FRAMEBUFFER          ); } }
+set_object_name :: inline (object: VkCommandPool        , name: string) { #if DEBUG { _set_object_name_helper(.COMMAND_POOL         ); } }
+set_object_name :: inline (object: VkSurfaceKHR         , name: string) { #if DEBUG { _set_object_name_helper(.SURFACE_KHR          ); } }
+set_object_name :: inline (object: VkSwapchainKHR       , name: string) { #if DEBUG { _set_object_name_helper(.SWAPCHAIN_KHR        ); } }
