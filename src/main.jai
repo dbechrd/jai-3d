@@ -54,8 +54,11 @@ instance: VkInstance;
 surface: VkSurfaceKHR;
 physical_device: VkPhysicalDevice;
 device: VkDevice;
-queue_family_index: u32;
-queue: VkQueue;
+
+transfer_queue_family_index: u32;
+render_queue_family_index: u32;
+transfer_queue: VkQueue;
+render_queue: VkQueue;
 
 MAX_PRESENT_MODE_COUNT :: 6; // At the moment in spec
 surface_format: VkSurfaceFormatKHR;
@@ -91,14 +94,14 @@ index_buffer_staging: Mappable_Device_Buffer;
 descriptor_pool: VkDescriptorPool;
 descriptor_sets: [FRAMES_IN_FLIGHT] VkDescriptorSet;
 
-TRANSFER_COMMAND_POOL_INDEX :: FRAMES_IN_FLIGHT;
-TRANSFER_COMMAND_BUFFER_INDEX :: FRAMES_IN_FLIGHT;
-// The +1 is for the temporary command pool/buffer we use for transfer operations
-command_pools: [FRAMES_IN_FLIGHT + 1] VkCommandPool;
-command_buffers: [FRAMES_IN_FLIGHT + 1] VkCommandBuffer;
+transfer_command_pools: [FRAMES_IN_FLIGHT] VkCommandPool;
+transfer_command_buffers: [FRAMES_IN_FLIGHT] VkCommandBuffer;
+render_command_pools: [FRAMES_IN_FLIGHT] VkCommandPool;
+render_command_buffers: [FRAMES_IN_FLIGHT] VkCommandBuffer;
 frame_fences: [FRAMES_IN_FLIGHT] VkFence;
-image_available_semaphores: [] VkSemaphore;  // array of [swapchain_images.count] semaphores
-render_finished_semaphores: [] VkSemaphore;  // array of [swapchain_images.count] semaphores
+transfer_finished_semaphores: [FRAMES_IN_FLIGHT] VkSemaphore;
+image_available_semaphores: [] VkSemaphore;    // array of [swapchain_images.count] semaphores
+render_finished_semaphores: [] VkSemaphore;    // array of [swapchain_images.count] semaphores
 
 Vertex :: struct {
     position: Vector3;
@@ -154,9 +157,10 @@ Input_Cmd :: struct {
 input_cmd: Input_Cmd;
 
 frame_number := 0;  // only increments when a frame is actually drawn
+delta_time: float64;
+now: float64;
 fps: float;
 smooth_fps: float;
-now: float64;
 
 #import "String";
 #import "System";
@@ -208,15 +212,22 @@ main :: () {
     if !create_command_pools_and_barriers() return;
     defer destroy_command_pools_and_barriers();
 
-    // TODO: One big buffer
+    //------------------------------------------
+    // load initial vertex data
+    //------------------------------------------
     init(*vertex_data);
     push_static_mesh_data();
+
+    if !transfer_queue_begin(0) return;
 
     if !create_vertex_buffer() return;
     defer destroy_vertex_buffer();
 
     if !create_index_buffer() return;
     defer destroy_index_buffer();
+
+    if !transfer_queue_submit(0, initial_fill=true) return;
+    //------------------------------------------
 
     if !create_uniform_buffers() return;
     defer destroy_uniform_buffers();
@@ -231,11 +242,16 @@ main :: () {
     quit := false;
     while !quit {
         timer := seconds_since_init();
-        delta_time := timer - last_frame_start;
+        delta_time = timer - last_frame_start;
         last_frame_start = timer;
         now += delta_time;
         fps = 1.0 / xx delta_time;
-        smooth_fps = smooth_fps * 0.999 + fps * 0.001;
+        if now < 1.0 {
+            // delay FPS smoothing during the first second while things are warming up
+            smooth_fps = fps;
+        } else {
+            smooth_fps = smooth_fps * 0.9999 + fps * 0.0001;
+        }
 
         // if frame_number % 100 == 0 {
         //     log("frame: %, elapsed_ms: %, fps: %, smooth_fps: %", frame_number, delta_time * 1000, fps, smooth_fps);
@@ -434,7 +450,14 @@ push_dynamic_mesh_data :: () {
         cursor.x += size.x * 1.5;
     }
     if frame_number % 100 == 0 {
-        set_window_title(window, tprint("3d - fps: % smooth_fps: %", fps, smooth_fps));
+        set_window_title(window, tprint(
+            "3d - dt: % ms, % fps, static: %/%, dynamic: %/%",
+            delta_time * 1000, smooth_fps,
+            vertex_data.vertex_regions[Buffer_Region_Usage.STATIC].storage.count,
+            vertex_data.index_regions [Buffer_Region_Usage.STATIC].storage.count,
+            vertex_data.vertex_regions[Buffer_Region_Usage.DYNAMIC].storage.count,
+            vertex_data.index_regions [Buffer_Region_Usage.DYNAMIC].storage.count,
+        ));
     }
     // log("fps split: % -> % % % %", smooth_fps, smooth_fps_thousands, smooth_fps_hundreds, smooth_fps_tens, smooth_fps_ones);
 
@@ -651,7 +674,7 @@ create_device :: () -> bool {
     log("Found % physical device(s).", physical_devices.count);
 
     // Find a queue family that can present on this device/surface
-    for it_physical_device: physical_devices {
+    for it_physical_device: physical_devices if !physical_device {
         queue_families := vkGetPhysicalDeviceQueueFamilyProperties(it_physical_device,, temp);
 
         log("Physical device #% supports % queues families:", it_index, queue_families.count);
@@ -664,10 +687,26 @@ create_device :: () -> bool {
             vkGetPhysicalDeviceSurfaceSupportKHR(it_physical_device, xx it_index, surface, *present_supported);
 
             if !physical_device && present_supported && (it.queueFlags & .GRAPHICS_BIT) {
-                physical_device = it_physical_device;
-                queue_family_index = xx it_index;
-                log("Queue family #% supports present and graphics. Let's use that.", it_index);
-                break it_physical_device;
+                // Look for a transfer queue on the same device
+                transfer_supported := false;
+                if it.queueFlags & .TRANSFER_BIT {
+                    transfer_queue_family_index = xx it_index;
+                    transfer_supported = true;
+                } else {
+                    for queue_families {
+                        if it.queueFlags & .TRANSFER_BIT {
+                            transfer_queue_family_index = xx it_index;
+                            transfer_supported = true;
+                        }
+                    }
+                }
+
+                if transfer_supported {
+                    physical_device = it_physical_device;
+                    render_queue_family_index = xx it_index;
+                    log("Queue family #% supported transfer. Queue family #% supports present and graphics. Let's use those.", transfer_queue_family_index, render_queue_family_index);
+                    break it_physical_device;
+                }
             }
         }
     }
@@ -679,7 +718,7 @@ create_device :: () -> bool {
 
     // Create a logical device and queue
     queue_create_info := VkDeviceQueueCreateInfo.{
-        queueFamilyIndex = queue_family_index,
+        queueFamilyIndex = render_queue_family_index,
         queueCount       = 1,
         pQueuePriorities = float.[1.0].data,
     };
@@ -697,14 +736,16 @@ create_device :: () -> bool {
     };
 
     VK_CHECK(vkCreateDevice(physical_device, *device_create_info, null, *device));
-    vkGetDeviceQueue(device, queue_family_index, queueIndex=0, *queue);
+    vkGetDeviceQueue(device, transfer_queue_family_index, queueIndex=0, *transfer_queue);
+    vkGetDeviceQueue(device, render_queue_family_index, queueIndex=0, *render_queue);
 
     // NOTE: We need a valid device because we can call set_object_name, that's why these are all here.
     set_object_name(instance, "Instance");
     set_object_name(surface, "Surface");
     set_object_name(physical_device, "Physical Device");
     set_object_name(device, "Device");
-    set_object_name(queue, "Device Queue");
+    set_object_name(transfer_queue, "Transfer Queue");
+    set_object_name(render_queue, "Render Queue");
     return true;
 }
 
@@ -1097,28 +1138,43 @@ destroy_framebuffers :: () {
 }
 
 create_command_pools_and_barriers :: () -> bool {
-    for * command_pools {
+    for * transfer_command_pools {
         command_pool_create_info := VkCommandPoolCreateInfo.{
             flags            = .TRANSIENT_BIT,  // hint that it's "short-lived" (per-frame in our case)
-            queueFamilyIndex = queue_family_index,
+            queueFamilyIndex = transfer_queue_family_index,
         };
         VK_CHECK(vkCreateCommandPool(device, *command_pool_create_info, null, it));
-        set_object_name(it.*, tprint("Command Pool #%", it_index));
+        set_object_name(it.*, tprint("Transfer Command Pool #%", it_index));
     }
 
-    for command_pools {
+    for transfer_command_pools {
         command_buffer_allocate_info := VkCommandBufferAllocateInfo.{
             commandPool        = it,
             level              = .PRIMARY,
             commandBufferCount = 1,
         };
-        VK_CHECK(vkAllocateCommandBuffers(device, *command_buffer_allocate_info, *command_buffers[it_index]));
-        set_object_name(it, tprint("Command Buffer #%", it_index));
+        VK_CHECK(vkAllocateCommandBuffers(device, *command_buffer_allocate_info, *transfer_command_buffers[it_index]));
+        set_object_name(it, tprint("Transfer Command Buffer #%", it_index));
     }
 
-    // Last command_pool/command_buffer entries are reserved for staging/transfers
-    set_object_name(command_pools[TRANSFER_COMMAND_POOL_INDEX], "Staging Command Pool");
-    set_object_name(command_buffers[TRANSFER_COMMAND_BUFFER_INDEX], "Staging Command Buffer");
+    for * render_command_pools {
+        command_pool_create_info := VkCommandPoolCreateInfo.{
+            flags            = .TRANSIENT_BIT,  // hint that it's "short-lived" (per-frame in our case)
+            queueFamilyIndex = render_queue_family_index,
+        };
+        VK_CHECK(vkCreateCommandPool(device, *command_pool_create_info, null, it));
+        set_object_name(it.*, tprint("Render Command Pool #%", it_index));
+    }
+
+    for render_command_pools {
+        command_buffer_allocate_info := VkCommandBufferAllocateInfo.{
+            commandPool        = it,
+            level              = .PRIMARY,
+            commandBufferCount = 1,
+        };
+        VK_CHECK(vkAllocateCommandBuffers(device, *command_buffer_allocate_info, *render_command_buffers[it_index]));
+        set_object_name(it, tprint("Render Command Buffer #%", it_index));
+    }
 
     fence_create_info := VkFenceCreateInfo.{
         flags = .SIGNALED_BIT,  // start it signaled so that the first frame block on a non-existent previous frame
@@ -1132,6 +1188,11 @@ create_command_pools_and_barriers :: () -> bool {
     render_finished_semaphores = NewArray(swapchain_images.count, VkSemaphore, initialize=false);
 
     semaphore_create_info: VkSemaphoreCreateInfo;
+    for * transfer_finished_semaphores {
+        VK_CHECK(vkCreateSemaphore(device, *semaphore_create_info, null, it));
+        set_object_name(it.*, tprint("Transfer Finished Sempahore #%", it_index));
+        log("Created transfer_finished_sempahore #%: %", it_index, it.*);
+    }
     for * image_available_semaphores {
         VK_CHECK(vkCreateSemaphore(device, *semaphore_create_info, null, it));
         set_object_name(it.*, tprint("Image Available Sempahore #%", it_index));
@@ -1152,6 +1213,9 @@ destroy_command_pools_and_barriers :: () {
         it.* = null;
     }
 
+    for transfer_finished_semaphores {
+        vkDestroySemaphore(device, it, null);
+    }
     for image_available_semaphores {
         vkDestroySemaphore(device, it, null);
     }
@@ -1162,7 +1226,11 @@ destroy_command_pools_and_barriers :: () {
     }
     array_reset(*render_finished_semaphores);
 
-    for * command_pools {
+    for * transfer_command_pools {
+        vkDestroyCommandPool(device, it.*, null);
+        it.* = null;
+    }
+    for * render_command_pools {
         vkDestroyCommandPool(device, it.*, null);
         it.* = null;
     }
@@ -1198,7 +1266,6 @@ create_buffer :: (debug_name: string, size: int, usage: VkBufferUsageFlags, prop
     memory_requirements: VkMemoryRequirements;
     vkGetBufferMemoryRequirements(device, buffer.*, *memory_requirements);
 
-    // NOTE: HOST_COHERENT_BIT maybe hurt performance, but we're going to replace this soon anyways.
     memory_found, memory_type_index := find_memory_type(memory_requirements.memoryTypeBits, properties, loc=loc);
     if !memory_found return false;
 
@@ -1213,15 +1280,19 @@ create_buffer :: (debug_name: string, size: int, usage: VkBufferUsageFlags, prop
     return true;
 }
 
-// TODO: This is *really* slow due to WaitIdle()!
-copy_buffer :: (src: VkBuffer, dst: VkBuffer, size: s64) -> bool {
-    command_buffer := command_buffers[TRANSFER_COMMAND_BUFFER_INDEX];
-    command_pool := command_pools[TRANSFER_COMMAND_POOL_INDEX];
+transfer_queue_begin :: (flight_frame_index: int) -> bool {
+    command_buffer := transfer_command_buffers[flight_frame_index];
 
     command_buffer_begin_info := VkCommandBufferBeginInfo.{
         flags = .ONE_TIME_SUBMIT_BIT,
     };
     VK_CHECK(vkBeginCommandBuffer(command_buffer, *command_buffer_begin_info));
+
+    return true;
+}
+
+transfer_queue_transfer :: (flight_frame_index: int, src: VkBuffer, dst: VkBuffer, size: s64) {
+    command_buffer := transfer_command_buffers[flight_frame_index];
 
     copy_region := VkBufferCopy.{
         srcOffset = 0,
@@ -1229,19 +1300,32 @@ copy_buffer :: (src: VkBuffer, dst: VkBuffer, size: s64) -> bool {
         size = xx size,
     };
     vkCmdCopyBuffer(command_buffer, src, dst, 1, *copy_region);
+}
+
+transfer_queue_submit :: (flight_frame_index: int, $initial_fill := false) -> bool {
+    command_buffer := transfer_command_buffers[flight_frame_index];
 
     VK_CHECK(vkEndCommandBuffer(command_buffer));
 
+    signal_semaphores: [] VkSemaphore;
+    #if !initial_fill {
+        signal_semaphores = .[ transfer_finished_semaphores[flight_frame_index] ];
+    }
+
     submit_info := VkSubmitInfo.{
+        // pWaitDstStageMask = VkPipelineStageFlags.[.VERTEX_INPUT_BIT].data,
         commandBufferCount = 1,
         pCommandBuffers = *command_buffer,
+        signalSemaphoreCount = xx signal_semaphores.count,
+        pSignalSemaphores = signal_semaphores.data,
     };
-    VK_CHECK(vkQueueSubmit(queue, 1, *submit_info, null));
 
-    // todo: do other work while this is happening, wait for it later when it's probably already done
-    VK_CHECK(vkQueueWaitIdle(queue));
-    // if we do async waiting, we probably need multiple command buffers in this pool?
-    VK_CHECK(vkResetCommandPool(device, command_pool, 0));
+    fence: VkFence;
+    #if initial_fill {
+        fence = frame_fences[0];
+        VK_CHECK(vkResetFences(device, 1, *fence));
+    }
+    VK_CHECK(vkQueueSubmit(transfer_queue, 1, *submit_info, fence));
 
     return true;
 }
@@ -1277,8 +1361,7 @@ create_staged_buffer :: (usage: VkBufferUsageFlags, buffer_regions: [] Buffer_Re
         offset += pool_size;
     }
 
-    if !copy_buffer(device_buffer_staging.buffer, device_buffer.buffer, device_buffer.size)
-        return false;
+    transfer_queue_transfer(0, device_buffer_staging.buffer, device_buffer.buffer, device_buffer.size);
 
     return true;
 }
@@ -1294,97 +1377,19 @@ destroy_staged_buffer :: (device_buffer: *Device_Buffer, device_buffer_staging: 
 create_vertex_buffer :: () -> bool {
     result := create_staged_buffer(.VERTEX_BUFFER_BIT, vertex_data.vertex_regions, *vertex_buffer, *vertex_buffer_staging);
     return result;
-    // vertex_buffer_staging.size = 0;
-    // for vertex_data.vertex_regions {
-    //     vertex_buffer_staging.size += it.storage.allocated;
-    // }
-    // vertex_buffer_staging.size *= size_of(Vertex);
-
-    // if !create_buffer("Vertex Buffer (staging)", vertex_buffer_staging.size,
-    //         .TRANSFER_SRC_BIT,
-    //         .HOST_VISIBLE_BIT | .HOST_COHERENT_BIT, *vertex_buffer_staging.buffer, *vertex_buffer_staging.memory)
-    //     return false;
-
-    // vertex_buffer.size = vertex_buffer_staging.size;
-
-    // if !create_buffer("Vertex Buffer (device)", vertex_buffer.size,
-    //         .TRANSFER_DST_BIT | .VERTEX_BUFFER_BIT,
-    //         .DEVICE_LOCAL_BIT, *vertex_buffer.buffer, *vertex_buffer.memory)
-    //     return false;
-
-    // VK_CHECK(vkMapMemory(device, vertex_buffer_staging.memory, 0, xx vertex_buffer_staging.size, 0, *vertex_buffer_staging.mapped));
-    // offset := 0;
-    // for * vertex_data.vertex_regions {
-    //     it.offset = offset;
-
-    //     bytes_in_use := it.storage.count * size_of(Vertex);
-    //     memcpy(vertex_buffer_staging.mapped + offset, it.storage.data, bytes_in_use);
-
-    //     pool_size := it.storage.allocated * size_of(Vertex);
-    //     offset += pool_size;
-    // }
-
-    // if !copy_buffer(vertex_buffer_staging.buffer, vertex_buffer.buffer, vertex_buffer.size)
-    //     return false;
-
-    // return true;
 }
 
 destroy_vertex_buffer :: () {
     destroy_staged_buffer(*vertex_buffer, *vertex_buffer_staging);
-    // vkDestroyBuffer(device, vertex_buffer.buffer, null);
-    // vkFreeMemory(device, vertex_buffer.memory, null);
-    // vkDestroyBuffer(device, vertex_buffer_staging.buffer, null);
-    // vkFreeMemory(device, vertex_buffer_staging.memory, null);
 }
 
 create_index_buffer :: () -> bool {
     result := create_staged_buffer(.INDEX_BUFFER_BIT, vertex_data.index_regions, *index_buffer, *index_buffer_staging);
     return result;
-
-    // index_buffer_staging.size = 0;
-    // for vertex_data.index_regions {
-    //     index_buffer_staging.size += it.storage.allocated;
-    // }
-    // index_buffer_staging.size *= size_of(u16);
-
-    // if !create_buffer("Index Buffer (staging)", index_buffer_staging.size,
-    //         .TRANSFER_SRC_BIT,
-    //         .HOST_VISIBLE_BIT | .HOST_COHERENT_BIT, *index_buffer_staging.buffer, *index_buffer_staging.memory)
-    //     return false;
-
-    // index_buffer.size = index_buffer_staging.size;
-
-    // if !create_buffer("Index Buffer (device)", index_buffer.size,
-    //         .TRANSFER_DST_BIT | .INDEX_BUFFER_BIT,
-    //         .DEVICE_LOCAL_BIT, *index_buffer.buffer, *index_buffer.memory)
-    //     return false;
-
-    // VK_CHECK(vkMapMemory(device, index_buffer_staging.memory, 0, xx index_buffer_staging.size, 0, *index_buffer_staging.mapped));
-    // offset := 0;
-    // for * vertex_data.index_regions {
-    //     it.offset = offset;
-
-    //     bytes_in_use := it.storage.count * size_of(u16);
-    //     memcpy(index_buffer_staging.mapped + offset, it.storage.data, bytes_in_use);
-
-    //     pool_size := it.storage.allocated * size_of(u16);
-    //     offset += pool_size;
-    // }
-
-    // if !copy_buffer(index_buffer_staging.buffer, index_buffer.buffer, index_buffer.size)
-    //     return false;
-
-    // return true;
 }
 
 destroy_index_buffer :: () {
     destroy_staged_buffer(*index_buffer, *index_buffer_staging);
-
-    // vkDestroyBuffer(device, index_buffer.buffer, null);
-    // vkFreeMemory(device, index_buffer.memory, null);
-    // vkDestroyBuffer(device, index_buffer_staging.buffer, null);
-    // vkFreeMemory(device, index_buffer_staging.memory, null);
 }
 
 create_uniform_buffers :: () -> bool {
@@ -1490,7 +1495,7 @@ to_radians :: (degrees: float) -> float {
 
 printed := false;
 
-sync_vertex_data_to_device :: (vertex_data: *Indexed_Buffer) -> bool {
+sync_vertex_data_to_device :: (flight_frame_index: int, vertex_data: *Indexed_Buffer, did_transfer: *bool) -> bool {
     for * vertex_data.vertex_regions {
         if it.dirty {
             bytes_in_use := it.storage.count * size_of(Vertex);
@@ -1508,20 +1513,22 @@ sync_vertex_data_to_device :: (vertex_data: *Indexed_Buffer) -> bool {
         }
     }
 
-    if vertex_buffer_staging.dirty {
-        if !copy_buffer(vertex_buffer_staging.buffer, vertex_buffer.buffer, vertex_buffer.size) {
-            log_error("Failed to copy vertex staging buffer to device buffer");
-            return false;
+    dirty := vertex_buffer_staging.dirty || index_buffer_staging.dirty;
+    if dirty {
+        if !transfer_queue_begin(flight_frame_index) return false;
+        if vertex_buffer_staging.dirty {
+            transfer_queue_transfer(flight_frame_index, vertex_buffer_staging.buffer, vertex_buffer.buffer, vertex_buffer.size);
+            vertex_buffer_staging.dirty = false;
         }
-        vertex_buffer_staging.dirty = false;
-    }
-    if index_buffer_staging.dirty {
-        if !copy_buffer(index_buffer_staging.buffer, index_buffer.buffer, index_buffer.size) {
-            log_error("Failed to copy index staging buffer to device buffer");
-            return false;
+        if index_buffer_staging.dirty {
+            transfer_queue_transfer(flight_frame_index, index_buffer_staging.buffer, index_buffer.buffer, index_buffer.size);
+            index_buffer_staging.dirty = false;
         }
-        index_buffer_staging.dirty = false;
+        if !transfer_queue_submit(flight_frame_index) return false;
+
+        did_transfer.* = true;
     }
+
     return true;
 }
 
@@ -1559,6 +1566,7 @@ update_per_frame_data :: (flight_frame_index: int) {
         }
     }
 
+    // TODO: Does this need synchronization?? How?
     memcpy(uniform_buffers[flight_frame_index].mapped, *per_frame_data, size_of(Per_Frame_Data));
 }
 
@@ -1589,22 +1597,24 @@ draw_frame :: (device: VkDevice) -> bool {
     // incredibly unlikely with double-buffering (since we use multiple fences), but could maybe
     // still happen in theory?
     VK_CHECK(vkResetFences(device, 1, *frame_fences[flight_frame_index]));
+    VK_CHECK(vkResetCommandPool(device, transfer_command_pools[flight_frame_index], 0));
+    VK_CHECK(vkResetCommandPool(device, render_command_pools[flight_frame_index], 0));
+    // resetting the pool clears the buffer names.. -_-
+    set_object_name(transfer_command_buffers[flight_frame_index], tprint("Transfer Command Buffer #%", flight_frame_index));
+    set_object_name(render_command_buffers[flight_frame_index], tprint("Render Command Buffer #%", flight_frame_index));
 
     push_dynamic_mesh_data();
 
-    if !sync_vertex_data_to_device(*vertex_data) return false;
+    did_transfer := false;
+    if !sync_vertex_data_to_device(flight_frame_index, *vertex_data, *did_transfer) return false;
     update_per_frame_data(flight_frame_index);
 
-    command_buffer := command_buffers[flight_frame_index];
-    set_object_name(command_buffer, tprint("Command Buffer #%", flight_frame_index));  // implicit reset clears the name.. -_-
-    VK_CHECK(vkResetCommandPool(device, command_pools[flight_frame_index], 0));
-    set_object_name(command_buffer, tprint("Command Buffer #%", flight_frame_index));  // implicit reset clears the name.. -_-
+    command_buffer := render_command_buffers[flight_frame_index];
 
     begin_info := VkCommandBufferBeginInfo.{
         flags = .ONE_TIME_SUBMIT_BIT  // will be immediately reused after submission (due to double/triple buffering)
     };
     VK_CHECK(vkBeginCommandBuffer(command_buffer, *begin_info));
-    set_object_name(command_buffer, tprint("Command Buffer #%", flight_frame_index));  // implicit reset clears the name.. -_-
 
     // // Clear frame.
     // subresource_range := VkImageSubresourceRange.{
@@ -1690,16 +1700,29 @@ draw_frame :: (device: VkDevice) -> bool {
 
     VK_CHECK(vkEndCommandBuffer(command_buffer));
 
+    wait_semaphores: [] VkSemaphore = .[
+        image_available_semaphores[swapchain_image_semaphore_index],
+        transfer_finished_semaphores[flight_frame_index],
+    ];
+    wait_dst_stage_masks: [] VkPipelineStageFlags = .[
+        .COLOR_ATTACHMENT_OUTPUT_BIT,
+        .VERTEX_INPUT_BIT,
+    ];
+    if !did_transfer {
+        wait_semaphores.count -= 1;
+        wait_dst_stage_masks.count -= 1;
+    }
+
     submit_info := VkSubmitInfo.{
-        waitSemaphoreCount   = 1,
-        pWaitSemaphores      = *image_available_semaphores[swapchain_image_semaphore_index],
-        pWaitDstStageMask    = VkPipelineStageFlags.[.COLOR_ATTACHMENT_OUTPUT_BIT].data,
+        waitSemaphoreCount   = xx wait_semaphores.count,
+        pWaitSemaphores      = wait_semaphores.data,
+        pWaitDstStageMask    = wait_dst_stage_masks.data,
         commandBufferCount   = 1,
         pCommandBuffers      = *command_buffer,
         signalSemaphoreCount = 1,
         pSignalSemaphores    = *render_finished_semaphores[swapchain_image_semaphore_index],
     };
-    VK_CHECK(vkQueueSubmit(queue, 1, *submit_info, frame_fences[flight_frame_index]));
+    VK_CHECK(vkQueueSubmit(render_queue, 1, *submit_info, frame_fences[flight_frame_index]));
 
     present_info := VkPresentInfoKHR.{
         waitSemaphoreCount = 1,
@@ -1709,7 +1732,7 @@ draw_frame :: (device: VkDevice) -> bool {
         pImageIndices      = *swapchain_image_index,
      // pResults           = *VkResult  // only useful when there's multiple swapchains
     };
-    result = vkQueuePresentKHR(queue, *present_info);
+    result = vkQueuePresentKHR(render_queue, *present_info);
 
     wants_recreate := false;
     if result == .ERROR_OUT_OF_DATE_KHR || result == .SUBOPTIMAL_KHR {
