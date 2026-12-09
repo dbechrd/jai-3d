@@ -41,8 +41,9 @@
 
 #import "Print_Vars";
 
-DEBUG :: true;
-MAX_QUEUED_FRAMES :: 2;
+DEBUG                 :: true;
+FRAMES_IN_FLIGHT      :: 2;
+//COMMAND_POOL_COUNT    :: FRAMES_IN_FLIGHT * WORKER_THREADS * ACTIVE_QUEUE_FAMILIES;
 
 debug_callback_handle: VkDebugReportCallbackEXT;
 
@@ -70,6 +71,35 @@ graphics_pipeline: VkPipeline;
 
 framebuffers: [] VkFramebuffer;
 
+Device_Buffer :: struct {
+    size: int;
+    buffer: VkBuffer;
+    memory: VkDeviceMemory;
+}
+Mappable_Device_Buffer :: struct {
+    size: int;
+    buffer: VkBuffer;
+    memory: VkDeviceMemory;  // persistent; mapped at creation, unmapped implicitly when freed
+    mapped: *void;
+    dirty: bool;
+}
+vertex_buffer: Device_Buffer;
+vertex_buffer_staging: Mappable_Device_Buffer;
+index_buffer: Device_Buffer;
+index_buffer_staging: Mappable_Device_Buffer;
+
+descriptor_pool: VkDescriptorPool;
+descriptor_sets: [FRAMES_IN_FLIGHT] VkDescriptorSet;
+
+TRANSFER_COMMAND_POOL_INDEX :: FRAMES_IN_FLIGHT;
+TRANSFER_COMMAND_BUFFER_INDEX :: FRAMES_IN_FLIGHT;
+// The +1 is for the temporary command pool/buffer we use for transfer operations
+command_pools: [FRAMES_IN_FLIGHT + 1] VkCommandPool;
+command_buffers: [FRAMES_IN_FLIGHT + 1] VkCommandBuffer;
+frame_fences: [FRAMES_IN_FLIGHT] VkFence;
+image_available_semaphores: [] VkSemaphore;  // array of [swapchain_images.count] semaphores
+render_finished_semaphores: [] VkSemaphore;  // array of [swapchain_images.count] semaphores
+
 Vertex :: struct {
     position: Vector3;
     color: Vector4;
@@ -81,116 +111,22 @@ Vertex :: struct {
 //   dynamic vertices
 //     mesh 1
 //     mesh 2
-Pool_Type :: enum {
+Buffer_Region_Usage :: enum {
     STATIC;
     DYNAMIC;
     Count;
 }
-Vertex_Data :: struct {
-    vertex_pools:   [Pool_Type.Count][..] Vertex;
-    vertex_offsets: [Pool_Type.Count] int;
-
-    index_pools:   [Pool_Type.Count][..] u16;
-    index_offsets: [Pool_Type.Count] int;
+Buffer_Region :: struct (Element_Type: Type) {
+    reset_every_frame: bool;
+    offset: int;
+    storage: [..] Element_Type;  // allocated = region size; count = in use
+    dirty: bool;
 }
-vertex_data: Vertex_Data;
-
-init :: (vertex_data: *Vertex_Data) {
-    array_reserve(*vertex_data.vertex_pools[Pool_Type.STATIC ], 18); //1024);
-    array_reserve(*vertex_data.vertex_pools[Pool_Type.DYNAMIC], 18); //1024);
-    array_reserve(*vertex_data.index_pools [Pool_Type.STATIC ], 18); //1024);
-    array_reserve(*vertex_data.index_pools [Pool_Type.DYNAMIC], 18); //1024);
-
-    vertex_offset := 0;
-    for vertex_data.vertex_pools {
-        vertex_data.vertex_offsets[it_index] = vertex_offset;
-        vertex_offset += it.allocated;
-    }
-
-    index_offset := 0;
-    for vertex_data.index_pools {
-        vertex_data.index_offsets[it_index] = index_offset;
-        index_offset += it.allocated;
-    }
-
-    dont_resize :: (mode: Allocator_Mode, size: s64, old_size: s64, old_memory: *void, allocator_data: *void) -> *void {
-        // The reason we cannot let this resize is because then the GPU buffer will be the wrong size
-        // and I'm too lazy to try to figure out how to dynamically recreate those buffers atm.
-        log_error("Statically allocated pool tried to resize. Make it bigger!");
-        exit(-1);
-        return null;
-    }
-    a := Allocator.{ proc = dont_resize };
-    vertex_data.vertex_pools[Pool_Type.STATIC ].allocator = a;
-    vertex_data.vertex_pools[Pool_Type.DYNAMIC].allocator = a;
-    vertex_data.index_pools [Pool_Type.STATIC ].allocator = a;
-    vertex_data.index_pools [Pool_Type.DYNAMIC].allocator = a;
+Indexed_Buffer :: struct {
+    vertex_regions: [Buffer_Region_Usage.Count] Buffer_Region(Vertex);
+    index_regions:  [Buffer_Region_Usage.Count] Buffer_Region(u16);
 }
-
-reset_dynamic_vertex_data :: () {
-    array_reset_keeping_memory(*vertex_data.vertex_pools[Pool_Type.DYNAMIC]);
-    array_reset_keeping_memory(*vertex_data.index_pools[Pool_Type.DYNAMIC]);
-}
-
-push_quad :: (pool_type: Pool_Type, p0: Vector3, p1: Vector3, p2: Vector3, p3: Vector3, c0: Vector4, c1: Vector4, c2: Vector4, c3: Vector4) {
-    vertex_array := *vertex_data.vertex_pools[pool_type];
-    index_array  := *vertex_data.index_pools[pool_type];
-
-    array_add(vertex_array, {p0, c0}, {p1, c1}, {p2, c2}, {p3, c3});
-
-    base := index_array.count/6*4;
-    indices := u16.[0, 1, 2, 2, 3, 0];
-    for * indices {
-        it.* += xx base;
-    }
-    array_add(index_array, ..indices);
-}
-
-push_static_mesh_data :: () {
-    // floor
-    push_quad(.STATIC, {-1.0, 0.0, -1.0},
-                       { 1.0, 0.0, -1.0},
-                       { 1.0, 0.0,  1.0},
-                       {-1.0, 0.0,  1.0},
-                       {0.3, 0.3, 0.4, 1.0},
-                       {0.3, 0.3, 0.4, 1.0},
-                       {0.3, 0.3, 0.4, 1.0},
-                       {0.3, 0.3, 0.4, 1.0});
-
-    // big square
-    push_quad(.STATIC, {-0.5, 1.0, 0.5},
-                       { 0.5, 1.0, 0.5},
-                       { 0.5, 0.0, 0.5},
-                       {-0.5, 0.0, 0.5},
-                       {1.0, 0.0, 0.0, 1.0},
-                       {0.0, 1.0, 0.0, 1.0},
-                       {0.0, 0.0, 1.0, 1.0},
-                       {1.0, 1.0, 1.0, 1.0});
-
-    // closer small square
-    push_quad(.STATIC, {-0.2, 0.5, 0.7},
-                       { 0.2, 0.5, 0.7},
-                       { 0.2, 0.0, 0.7},
-                       {-0.2, 0.0, 0.7},
-                       {0.6, 0.6, 0.6, 0.3},
-                       {0.6, 0.6, 0.6, 0.3},
-                       {0.6, 0.6, 0.6, 0.3},
-                       {0.6, 0.6, 0.6, 0.3});
-
-    push_quad(.DYNAMIC, {-1.0, 0.1, -1.0},
-                        { 1.0, 0.1, -1.0},
-                        { 1.0, 0.1,  1.0},
-                        {-1.0, 0.1,  1.0},
-                        {0.7, 0.3, 0.4, 1.0},
-                        {0.7, 0.3, 0.4, 1.0},
-                        {0.7, 0.3, 0.4, 1.0},
-                        {0.7, 0.3, 0.4, 1.0});
-}
-
-vertex_buffer: VkBuffer;
-vertex_buffer_memory: VkDeviceMemory;
-index_buffer: VkBuffer;
-index_buffer_memory: VkDeviceMemory;
+vertex_data: Indexed_Buffer;
 
 Per_Frame_Data :: struct {
     values: struct {
@@ -202,21 +138,7 @@ Per_Frame_Data :: struct {
     view: Matrix4;
     proj: Matrix4;
 }
-Uniform_Buffer :: struct {
-    buffer: VkBuffer;
-    memory: VkDeviceMemory;
-    mapped: *void;
-}
-uniform_buffers: [MAX_QUEUED_FRAMES] Uniform_Buffer;
-
-descriptor_pool: VkDescriptorPool;
-descriptor_sets: [MAX_QUEUED_FRAMES] VkDescriptorSet;
-
-command_pool: VkCommandPool;
-command_buffers: [MAX_QUEUED_FRAMES] VkCommandBuffer;
-frame_fences: [MAX_QUEUED_FRAMES] VkFence; // Create with VK_FENCE_CREATE_SIGNALED_BIT.
-image_available_semaphores: [] VkSemaphore;
-render_finished_semaphores: [] VkSemaphore;
+uniform_buffers: [FRAMES_IN_FLIGHT] Mappable_Device_Buffer;
 
 Camera :: struct {
     position := Vector3.{ 0.0, 1.0, 3.0 };
@@ -231,7 +153,7 @@ Input_Cmd :: struct {
 }
 input_cmd: Input_Cmd;
 
-frame_index := 0;
+frame_number := 0;  // only increments when a frame is actually drawn
 fps: float;
 smooth_fps: float;
 now: float64;
@@ -283,8 +205,8 @@ main :: () {
     if !create_framebuffers() return;
     defer destroy_framebuffers();
 
-    if !create_command_pool_and_barriers() return;
-    defer destroy_command_pool_and_barriers();
+    if !create_command_pools_and_barriers() return;
+    defer destroy_command_pools_and_barriers();
 
     // TODO: One big buffer
     init(*vertex_data);
@@ -302,14 +224,6 @@ main :: () {
     if !create_descriptor_pool_and_sets() return;
     defer destroy_descriptor_pool_and_sets();
 
-    // Last defer, we want this to happen before any other cleanup
-    defer {
-        result := vkDeviceWaitIdle(device);
-        if result != .SUCCESS {
-            log_warning("Device wait idle failed: %. Will try to destroy resources anyway.", result);
-        }
-    }
-
     context.lumberjack.log_source = "";
 
     last_frame_start := seconds_since_init() - 1.0/60.0;
@@ -321,10 +235,10 @@ main :: () {
         last_frame_start = timer;
         now += delta_time;
         fps = 1.0 / xx delta_time;
-        smooth_fps = smooth_fps * 0.99 + fps * 0.01;
+        smooth_fps = smooth_fps * 0.999 + fps * 0.001;
 
-        // if frame_index % 100 == 0 {
-        //     log("frame: %, elapsed_ms: %, fps: %, smooth_fps: %", frame_index, delta_time * 1000, fps, smooth_fps);
+        // if frame_number % 100 == 0 {
+        //     log("frame: %, elapsed_ms: %, fps: %, smooth_fps: %", frame_number, delta_time * 1000, fps, smooth_fps);
         // }
 
         update_window_events();
@@ -369,14 +283,161 @@ main :: () {
         //                     {0.7, 0.3, 0.4, 1.0});
 
         if !window_minimized && window_size.width && window_size.height {
+            // log("Frame %", frame_number);
             if !draw_frame(device) break;
+            frame_number += 1;
         } else {
             sleep_milliseconds(1);
         }
 
-        // reset_dynamic_vertex_data();
+        reset_dynamic_regions(vertex_data);
         reset_temporary_storage();
     }
+
+    // We want this to happen before all the deferred cleanup
+    result := vkDeviceWaitIdle(device);
+    if result != .SUCCESS {
+        log_warning("Device wait idle failed: %. Will try to destroy resources anyway.", result);
+    }
+}
+
+init :: (vertex_data: *Indexed_Buffer) {
+    dont_resize_proc :: (mode: Allocator_Mode, size: s64, old_size: s64, old_memory: *void, allocator_data: *void) -> *void {
+        // The reason we cannot let this resize is because then the GPU buffer will be the wrong size
+        // and I'm too lazy to try to figure out how to dynamically recreate those buffers atm.
+        log_error("Statically allocated pool tried to resize. Make it bigger!");
+        exit(-1);
+        return null;
+    }
+    dont_resize := Allocator.{ proc = dont_resize_proc };
+
+    MAX_ELEMENTS :: 1024;
+
+    offset := 0;
+    for * vertex_data.vertex_regions {
+        it.offset = offset;
+        array_reserve(*it.storage, MAX_ELEMENTS);
+        it.storage.allocator = dont_resize;
+        offset += it.storage.allocated;
+    }
+    offset = 0;
+    for * vertex_data.index_regions {
+        it.offset = offset;
+        array_reserve(*it.storage, MAX_ELEMENTS);
+        it.storage.allocator = dont_resize;
+        offset += it.storage.allocated;
+    }
+
+    vertex_data.vertex_regions[Buffer_Region_Usage.DYNAMIC].reset_every_frame = true;
+    vertex_data.index_regions[Buffer_Region_Usage.DYNAMIC].reset_every_frame = true;
+}
+
+reset_dynamic_regions :: (buffer: Indexed_Buffer) {
+    for buffer.vertex_regions if it.reset_every_frame {
+        array_reset_keeping_memory(*it.storage);
+    }
+    for buffer.index_regions if it.reset_every_frame {
+        array_reset_keeping_memory(*it.storage);
+    }
+}
+
+push_quad :: (usage: Buffer_Region_Usage, p0: Vector3, p1: Vector3, p2: Vector3, p3: Vector3, c0: Vector4, c1: Vector4, c2: Vector4, c3: Vector4) {
+    vertex_region := *vertex_data.vertex_regions[usage];
+    index_region  := *vertex_data.index_regions[usage];
+
+    array_add(*vertex_region.storage, {p0, c0}, {p1, c1}, {p2, c2}, {p3, c3});
+    vertex_region.dirty = true;
+
+    base := index_region.storage.count/6*4;
+    indices := u16.[0, 1, 2, 2, 3, 0];
+    for * indices {
+        it.* += xx base;
+    }
+    array_add(*index_region.storage, ..indices);
+    index_region.dirty = true;
+}
+
+push_quad :: (usage: Buffer_Region_Usage, center: Vector3, extents: Vector2, color: Vector4) {
+    push_quad(usage,
+        center,
+        center + {         0, extents.y, 0 },
+        center + { extents.x, extents.y, 0 },
+        center + { extents.x,         0, 0 },
+        color, color, color, color);
+}
+
+push_static_mesh_data :: () {
+    // floor
+    push_quad(.STATIC, {-1.0, 0.0, -1.0},
+                       { 1.0, 0.0, -1.0},
+                       { 1.0, 0.0,  1.0},
+                       {-1.0, 0.0,  1.0},
+                       {0.3, 0.3, 0.4, 1.0},
+                       {0.3, 0.3, 0.4, 1.0},
+                       {0.3, 0.3, 0.4, 1.0},
+                       {0.3, 0.3, 0.4, 1.0});
+
+    // big square
+    push_quad(.STATIC, {-0.5, 1.0, 0.5},
+                       { 0.5, 1.0, 0.5},
+                       { 0.5, 0.0, 0.5},
+                       {-0.5, 0.0, 0.5},
+                       {1.0, 0.0, 0.0, 1.0},
+                       {0.0, 1.0, 0.0, 1.0},
+                       {0.0, 0.0, 1.0, 1.0},
+                       {1.0, 1.0, 1.0, 1.0});
+
+    // closer small square
+    push_quad(.STATIC, {-0.2, 0.5, 0.7},
+                       { 0.2, 0.5, 0.7},
+                       { 0.2, 0.0, 0.7},
+                       {-0.2, 0.0, 0.7},
+                       {0.6, 0.6, 0.6, 0.3},
+                       {0.6, 0.6, 0.6, 0.3},
+                       {0.6, 0.6, 0.6, 0.3},
+                       {0.6, 0.6, 0.6, 0.3});
+}
+
+push_dynamic_mesh_data :: () {
+    // second floor, dynamic test
+    // push_quad(.DYNAMIC, {-1.0, 0.1, -1.0},
+    //                     { 1.0, 0.1, -1.0},
+    //                     { 1.0, 0.1,  1.0},
+    //                     {-1.0, 0.1,  1.0},
+    //                     {0.7, 0.3, 0.4, 1.0},
+    //                     {0.7, 0.3, 0.4, 1.0},
+    //                     {0.7, 0.3, 0.4, 1.0},
+    //                     {0.7, 0.3, 0.4, 1.0});
+
+    // fps squares
+    bottom_left := Vector2.{ -0.1, 1.1 };
+    cursor := bottom_left;
+
+    smooth_fps_int := smooth_fps.(int);
+    smooth_fps_digits := int.[
+        smooth_fps_int / 1000 % 10,
+        smooth_fps_int / 100 % 10,
+        smooth_fps_int / 10 % 10,
+        smooth_fps_int / 1 % 10,
+    ];
+    size := Vector2.{ 0.04, 0.01 };
+    spacing := size.y * 0.5;
+    for smooth_fps_digits {
+        for value_index: 0..it-1 {
+            BLUE :: Vector4.{.4, .7, 1, 1};
+            WHITE :: Vector4.{1, 1, 1, 1};
+            color := ifx it >= 5 && value_index < 5 then BLUE else WHITE;
+            push_quad(.DYNAMIC, {cursor.x, cursor.y, 0}, size, color);
+            cursor.y += size.y + spacing;
+        }
+        cursor.y = bottom_left.y;
+        cursor.x += size.x * 1.5;
+    }
+    if frame_number % 100 == 0 {
+        set_window_title(window, tprint("3d - fps: % smooth_fps: %", fps, smooth_fps));
+    }
+    // log("fps split: % -> % % % %", smooth_fps, smooth_fps_thousands, smooth_fps_hundreds, smooth_fps_tens, smooth_fps_ones);
+
 }
 
 VK_CHECK :: (result: VkResult, desc := "", $skip_return := false, loc := #caller_location, call := #caller_code) #expand {
@@ -1035,23 +1096,29 @@ destroy_framebuffers :: () {
     array_reset(*framebuffers);
 }
 
-create_command_pool_and_barriers :: () -> bool {
-    command_pool_create_info := VkCommandPoolCreateInfo.{
-        flags            = .RESET_COMMAND_BUFFER_BIT,  // causes vkBeginCommandBuffer to implicitly reset the buffer (vkResetCommandBuffer)
-        queueFamilyIndex = queue_family_index,
-    };
-    VK_CHECK(vkCreateCommandPool(device, *command_pool_create_info, null, *command_pool));
-    set_object_name(command_pool, "Command Pool");
+create_command_pools_and_barriers :: () -> bool {
+    for * command_pools {
+        command_pool_create_info := VkCommandPoolCreateInfo.{
+            flags            = .TRANSIENT_BIT,  // hint that it's "short-lived" (per-frame in our case)
+            queueFamilyIndex = queue_family_index,
+        };
+        VK_CHECK(vkCreateCommandPool(device, *command_pool_create_info, null, it));
+        set_object_name(it.*, tprint("Command Pool #%", it_index));
+    }
 
-    command_buffer_allocate_info := VkCommandBufferAllocateInfo.{
-        commandPool        = command_pool,
-        level              = .PRIMARY,
-        commandBufferCount = MAX_QUEUED_FRAMES,
-    };
-    VK_CHECK(vkAllocateCommandBuffers(device, *command_buffer_allocate_info, command_buffers.data));
-    for command_buffers {
+    for command_pools {
+        command_buffer_allocate_info := VkCommandBufferAllocateInfo.{
+            commandPool        = it,
+            level              = .PRIMARY,
+            commandBufferCount = 1,
+        };
+        VK_CHECK(vkAllocateCommandBuffers(device, *command_buffer_allocate_info, *command_buffers[it_index]));
         set_object_name(it, tprint("Command Buffer #%", it_index));
     }
+
+    // Last command_pool/command_buffer entries are reserved for staging/transfers
+    set_object_name(command_pools[TRANSFER_COMMAND_POOL_INDEX], "Staging Command Pool");
+    set_object_name(command_buffers[TRANSFER_COMMAND_BUFFER_INDEX], "Staging Command Buffer");
 
     fence_create_info := VkFenceCreateInfo.{
         flags = .SIGNALED_BIT,  // start it signaled so that the first frame block on a non-existent previous frame
@@ -1079,7 +1146,7 @@ create_command_pool_and_barriers :: () -> bool {
     return true;
 }
 
-destroy_command_pool_and_barriers :: () {
+destroy_command_pools_and_barriers :: () {
     for * frame_fences {
         vkDestroyFence(device, it.*, null);
         it.* = null;
@@ -1095,8 +1162,10 @@ destroy_command_pool_and_barriers :: () {
     }
     array_reset(*render_finished_semaphores);
 
-    vkDestroyCommandPool(device, command_pool, null);
-    command_pool = null;
+    for * command_pools {
+        vkDestroyCommandPool(device, it.*, null);
+        it.* = null;
+    }
 }
 
 find_memory_type :: (type_filter: u32, desired_properties: VkMemoryPropertyFlags, loc := #caller_location) -> success: bool, memory_type_index: u32 = U32_MAX {
@@ -1115,7 +1184,7 @@ find_memory_type :: (type_filter: u32, desired_properties: VkMemoryPropertyFlags
 }
 
 // NOTE: If returns false, caller is responsible for ensuring buffer/buffer_memory are freed
-create_buffer :: (debug_name: string, size: s64, usage: VkBufferUsageFlags, properties: VkMemoryPropertyFlags, buffer: *VkBuffer, buffer_memory: *VkDeviceMemory, loc := #caller_location) -> bool {
+create_buffer :: (debug_name: string, size: int, usage: VkBufferUsageFlags, properties: VkMemoryPropertyFlags, buffer: *VkBuffer, buffer_memory: *VkDeviceMemory, loc := #caller_location) -> bool {
     buffer_create_info := VkBufferCreateInfo.{
         size = xx size,
         usage = usage,
@@ -1144,138 +1213,188 @@ create_buffer :: (debug_name: string, size: s64, usage: VkBufferUsageFlags, prop
     return true;
 }
 
+// TODO: This is *really* slow due to WaitIdle()!
 copy_buffer :: (src: VkBuffer, dst: VkBuffer, size: s64) -> bool {
-    command_buffer_allocate_info := VkCommandBufferAllocateInfo.{
-        level = .PRIMARY,
-        commandPool = command_pool,  // TODO: make a separate transient command pool for stuff like this?
-        commandBufferCount = 1,
-    };
-
-    copy_command_buffer: VkCommandBuffer;
-    VK_CHECK(vkAllocateCommandBuffers(device, *command_buffer_allocate_info, *copy_command_buffer));
-    defer vkFreeCommandBuffers(device, command_pool, 1, *copy_command_buffer);
+    command_buffer := command_buffers[TRANSFER_COMMAND_BUFFER_INDEX];
+    command_pool := command_pools[TRANSFER_COMMAND_POOL_INDEX];
 
     command_buffer_begin_info := VkCommandBufferBeginInfo.{
         flags = .ONE_TIME_SUBMIT_BIT,
     };
-    VK_CHECK(vkBeginCommandBuffer(copy_command_buffer, *command_buffer_begin_info));
+    VK_CHECK(vkBeginCommandBuffer(command_buffer, *command_buffer_begin_info));
 
     copy_region := VkBufferCopy.{
         srcOffset = 0,
         dstOffset = 0,
         size = xx size,
     };
-    vkCmdCopyBuffer(copy_command_buffer, src, dst, 1, *copy_region);
+    vkCmdCopyBuffer(command_buffer, src, dst, 1, *copy_region);
 
-    VK_CHECK(vkEndCommandBuffer(copy_command_buffer));
+    VK_CHECK(vkEndCommandBuffer(command_buffer));
 
     submit_info := VkSubmitInfo.{
         commandBufferCount = 1,
-        pCommandBuffers = *copy_command_buffer,
+        pCommandBuffers = *command_buffer,
     };
     VK_CHECK(vkQueueSubmit(queue, 1, *submit_info, null));
 
     // todo: do other work while this is happening, wait for it later when it's probably already done
     VK_CHECK(vkQueueWaitIdle(queue));
+    // if we do async waiting, we probably need multiple command buffers in this pool?
+    VK_CHECK(vkResetCommandPool(device, command_pool, 0));
 
     return true;
+}
+
+create_staged_buffer :: (usage: VkBufferUsageFlags, buffer_regions: [] Buffer_Region($T), device_buffer: *Device_Buffer, device_buffer_staging: *Mappable_Device_Buffer) -> bool {
+    device_buffer_staging.size = 0;
+    for buffer_regions {
+        device_buffer_staging.size += it.storage.allocated;
+    }
+    device_buffer_staging.size *= size_of(T);
+
+    if !create_buffer("Vertex Buffer (staging)", device_buffer_staging.size,
+            .TRANSFER_SRC_BIT,
+            .HOST_VISIBLE_BIT | .HOST_COHERENT_BIT, *device_buffer_staging.buffer, *device_buffer_staging.memory)
+        return false;
+
+    device_buffer.size = device_buffer_staging.size;
+
+    if !create_buffer("Vertex Buffer (device)", device_buffer.size,
+            .TRANSFER_DST_BIT | usage,
+            .DEVICE_LOCAL_BIT, *device_buffer.buffer, *device_buffer.memory)
+        return false;
+
+    VK_CHECK(vkMapMemory(device, device_buffer_staging.memory, 0, xx device_buffer_staging.size, 0, *device_buffer_staging.mapped));
+    offset := 0;
+    for * buffer_regions {
+        it.offset = offset;
+
+        bytes_in_use := it.storage.count * size_of(T);
+        memcpy(device_buffer_staging.mapped + offset, it.storage.data, bytes_in_use);
+
+        pool_size := it.storage.allocated * size_of(T);
+        offset += pool_size;
+    }
+
+    if !copy_buffer(device_buffer_staging.buffer, device_buffer.buffer, device_buffer.size)
+        return false;
+
+    return true;
+}
+
+destroy_staged_buffer :: (device_buffer: *Device_Buffer, device_buffer_staging: *Mappable_Device_Buffer) {
+    vkDestroyBuffer(device, device_buffer.buffer, null);
+    vkFreeMemory(device, device_buffer.memory, null);
+
+    vkDestroyBuffer(device, device_buffer_staging.buffer, null);
+    vkFreeMemory(device, device_buffer_staging.memory, null);
 }
 
 create_vertex_buffer :: () -> bool {
-    buffer_size := 0;
-    for vertex_data.vertex_pools {
-        buffer_size += it.allocated;
-    }
-    buffer_size *= size_of(Vertex);
+    result := create_staged_buffer(.VERTEX_BUFFER_BIT, vertex_data.vertex_regions, *vertex_buffer, *vertex_buffer_staging);
+    return result;
+    // vertex_buffer_staging.size = 0;
+    // for vertex_data.vertex_regions {
+    //     vertex_buffer_staging.size += it.storage.allocated;
+    // }
+    // vertex_buffer_staging.size *= size_of(Vertex);
 
-    staging_buffer: VkBuffer;
-    staging_buffer_memory: VkDeviceMemory;
-    defer vkDestroyBuffer(device, staging_buffer, null);
-    defer vkFreeMemory(device, staging_buffer_memory, null);
-    if !create_buffer("Vertex Buffer (staging)", buffer_size,
-            .TRANSFER_SRC_BIT,
-            .HOST_VISIBLE_BIT | .HOST_COHERENT_BIT, *staging_buffer, *staging_buffer_memory)
-        return false;
+    // if !create_buffer("Vertex Buffer (staging)", vertex_buffer_staging.size,
+    //         .TRANSFER_SRC_BIT,
+    //         .HOST_VISIBLE_BIT | .HOST_COHERENT_BIT, *vertex_buffer_staging.buffer, *vertex_buffer_staging.memory)
+    //     return false;
 
-    buffer_memory: *void;
-    VK_CHECK(vkMapMemory(device, staging_buffer_memory, 0, xx buffer_size, 0, *buffer_memory));
-    pool_offset := 0;
-    for vertex_data.vertex_pools {
-        pool_size := it.allocated * size_of(Vertex);
-        pool_in_use := it.count * size_of(Vertex);
-        memcpy(buffer_memory + pool_offset, it.data, pool_in_use);
-        pool_offset += pool_size;
-    }
-    vkUnmapMemory(device, staging_buffer_memory);
+    // vertex_buffer.size = vertex_buffer_staging.size;
 
-    if !create_buffer("Vertex Buffer", xx buffer_size,
-            .TRANSFER_DST_BIT | .VERTEX_BUFFER_BIT,
-            .DEVICE_LOCAL_BIT, *vertex_buffer, *vertex_buffer_memory)
-        return false;
+    // if !create_buffer("Vertex Buffer (device)", vertex_buffer.size,
+    //         .TRANSFER_DST_BIT | .VERTEX_BUFFER_BIT,
+    //         .DEVICE_LOCAL_BIT, *vertex_buffer.buffer, *vertex_buffer.memory)
+    //     return false;
 
-    if !copy_buffer(staging_buffer, vertex_buffer, buffer_size)
-        return false;
+    // VK_CHECK(vkMapMemory(device, vertex_buffer_staging.memory, 0, xx vertex_buffer_staging.size, 0, *vertex_buffer_staging.mapped));
+    // offset := 0;
+    // for * vertex_data.vertex_regions {
+    //     it.offset = offset;
 
-    return true;
+    //     bytes_in_use := it.storage.count * size_of(Vertex);
+    //     memcpy(vertex_buffer_staging.mapped + offset, it.storage.data, bytes_in_use);
+
+    //     pool_size := it.storage.allocated * size_of(Vertex);
+    //     offset += pool_size;
+    // }
+
+    // if !copy_buffer(vertex_buffer_staging.buffer, vertex_buffer.buffer, vertex_buffer.size)
+    //     return false;
+
+    // return true;
 }
 
 destroy_vertex_buffer :: () {
-    vkDestroyBuffer(device, vertex_buffer, null);
-    vkFreeMemory(device, vertex_buffer_memory, null);
+    destroy_staged_buffer(*vertex_buffer, *vertex_buffer_staging);
+    // vkDestroyBuffer(device, vertex_buffer.buffer, null);
+    // vkFreeMemory(device, vertex_buffer.memory, null);
+    // vkDestroyBuffer(device, vertex_buffer_staging.buffer, null);
+    // vkFreeMemory(device, vertex_buffer_staging.memory, null);
 }
 
 create_index_buffer :: () -> bool {
-    buffer_size := 0;
-    for vertex_data.index_pools {
-        buffer_size += it.allocated;
-    }
-    buffer_size *= size_of(u16);
+    result := create_staged_buffer(.INDEX_BUFFER_BIT, vertex_data.index_regions, *index_buffer, *index_buffer_staging);
+    return result;
 
-    staging_buffer: VkBuffer;
-    staging_buffer_memory: VkDeviceMemory;
-    defer vkDestroyBuffer(device, staging_buffer, null);
-    defer vkFreeMemory(device, staging_buffer_memory, null);
-    if !create_buffer("Index Buffer (staging)", buffer_size,
-            .TRANSFER_SRC_BIT,
-            .HOST_VISIBLE_BIT | .HOST_COHERENT_BIT, *staging_buffer, *staging_buffer_memory)
-        return false;
+    // index_buffer_staging.size = 0;
+    // for vertex_data.index_regions {
+    //     index_buffer_staging.size += it.storage.allocated;
+    // }
+    // index_buffer_staging.size *= size_of(u16);
 
-    buffer_memory: *void;
-    VK_CHECK(vkMapMemory(device, staging_buffer_memory, 0, xx buffer_size, 0, *buffer_memory));
-    pool_offset := 0;
-    for vertex_data.index_pools {
-        pool_size := it.allocated * size_of(u16);
-        pool_in_use := it.count * size_of(u16);
-        memcpy(buffer_memory + pool_offset, it.data, pool_in_use);
-        pool_offset += pool_size;
-    }
-    vkUnmapMemory(device, staging_buffer_memory);
+    // if !create_buffer("Index Buffer (staging)", index_buffer_staging.size,
+    //         .TRANSFER_SRC_BIT,
+    //         .HOST_VISIBLE_BIT | .HOST_COHERENT_BIT, *index_buffer_staging.buffer, *index_buffer_staging.memory)
+    //     return false;
 
-    if !create_buffer("Index Buffer", xx buffer_size,
-            .TRANSFER_DST_BIT | .INDEX_BUFFER_BIT,
-            .DEVICE_LOCAL_BIT, *index_buffer, *index_buffer_memory)
-        return false;
+    // index_buffer.size = index_buffer_staging.size;
 
-    if !copy_buffer(staging_buffer, index_buffer, buffer_size)
-        return false;
+    // if !create_buffer("Index Buffer (device)", index_buffer.size,
+    //         .TRANSFER_DST_BIT | .INDEX_BUFFER_BIT,
+    //         .DEVICE_LOCAL_BIT, *index_buffer.buffer, *index_buffer.memory)
+    //     return false;
 
-    return true;
+    // VK_CHECK(vkMapMemory(device, index_buffer_staging.memory, 0, xx index_buffer_staging.size, 0, *index_buffer_staging.mapped));
+    // offset := 0;
+    // for * vertex_data.index_regions {
+    //     it.offset = offset;
+
+    //     bytes_in_use := it.storage.count * size_of(u16);
+    //     memcpy(index_buffer_staging.mapped + offset, it.storage.data, bytes_in_use);
+
+    //     pool_size := it.storage.allocated * size_of(u16);
+    //     offset += pool_size;
+    // }
+
+    // if !copy_buffer(index_buffer_staging.buffer, index_buffer.buffer, index_buffer.size)
+    //     return false;
+
+    // return true;
 }
 
 destroy_index_buffer :: () {
-    vkDestroyBuffer(device, index_buffer, null);
-    vkFreeMemory(device, index_buffer_memory, null);
+    destroy_staged_buffer(*index_buffer, *index_buffer_staging);
+
+    // vkDestroyBuffer(device, index_buffer.buffer, null);
+    // vkFreeMemory(device, index_buffer.memory, null);
+    // vkDestroyBuffer(device, index_buffer_staging.buffer, null);
+    // vkFreeMemory(device, index_buffer_staging.memory, null);
 }
 
 create_uniform_buffers :: () -> bool {
-    buffer_size := size_of(Per_Frame_Data);
-
-    for uniform_buffers {
-        if !create_buffer("Uniform Buffer", buffer_size, .UNIFORM_BUFFER_BIT, .HOST_VISIBLE_BIT | .HOST_COHERENT_BIT,
+    for * uniform_buffers {
+        it.size = size_of(Per_Frame_Data);
+        if !create_buffer("Uniform Buffer", it.size, .UNIFORM_BUFFER_BIT, .HOST_VISIBLE_BIT | .HOST_COHERENT_BIT,
                 *it.buffer, *it.memory)
             return false;
-        log("Created uniform buffer: % (% bytes)", it.buffer, buffer_size);
-        VK_CHECK(vkMapMemory(device, it.memory, 0, xx buffer_size, 0, *it.mapped));
+        log("Created uniform buffer: % (% bytes)", it.buffer, it.size);
+        VK_CHECK(vkMapMemory(device, it.memory, 0, xx it.size, 0, *it.mapped));
     }
 
     return true;
@@ -1291,10 +1410,10 @@ destroy_uniform_buffers :: () {
 
 create_descriptor_pool_and_sets :: () -> bool {
     descriptor_pool_create_info := VkDescriptorPoolCreateInfo.{
-        maxSets = MAX_QUEUED_FRAMES,
+        maxSets = FRAMES_IN_FLIGHT,
         pPoolSizes = VkDescriptorPoolSize.[{
             type            = .UNIFORM_BUFFER,
-            descriptorCount = MAX_QUEUED_FRAMES,
+            descriptorCount = FRAMES_IN_FLIGHT,
         }].data,
         //----------------------------------------
         poolSizeCount = 1,  // ^MUST MATCH ARRAY^
@@ -1304,14 +1423,14 @@ create_descriptor_pool_and_sets :: () -> bool {
     set_object_name(descriptor_pool, "Descriptor Pool");
 
     // we need N copies of the layout.. -_-
-    descriptor_set_layouts: [MAX_QUEUED_FRAMES] VkDescriptorSetLayout;
+    descriptor_set_layouts: [FRAMES_IN_FLIGHT] VkDescriptorSetLayout;
     for * descriptor_set_layouts {
         it.* = descriptor_set_layout;
     }
 
     descriptor_set_allocate_info := VkDescriptorSetAllocateInfo.{
         descriptorPool = descriptor_pool,
-        descriptorSetCount = MAX_QUEUED_FRAMES,
+        descriptorSetCount = FRAMES_IN_FLIGHT,
         pSetLayouts = descriptor_set_layouts.data,
     };
     VK_CHECK(vkAllocateDescriptorSets(device, *descriptor_set_allocate_info, descriptor_sets.data));
@@ -1371,7 +1490,42 @@ to_radians :: (degrees: float) -> float {
 
 printed := false;
 
-update_per_frame_data :: (queued_frame_index: int) {
+sync_vertex_data_to_device :: (vertex_data: *Indexed_Buffer) -> bool {
+    for * vertex_data.vertex_regions {
+        if it.dirty {
+            bytes_in_use := it.storage.count * size_of(Vertex);
+            memcpy(vertex_buffer_staging.mapped + it.offset, it.storage.data, bytes_in_use);
+            vertex_buffer_staging.dirty = true;
+            it.dirty = false;
+        }
+    }
+    for * vertex_data.index_regions {
+        if it.dirty {
+            bytes_in_use := it.storage.count * size_of(u16);
+            memcpy(index_buffer_staging.mapped + it.offset, it.storage.data, bytes_in_use);
+            index_buffer_staging.dirty = true;
+            it.dirty = false;
+        }
+    }
+
+    if vertex_buffer_staging.dirty {
+        if !copy_buffer(vertex_buffer_staging.buffer, vertex_buffer.buffer, vertex_buffer.size) {
+            log_error("Failed to copy vertex staging buffer to device buffer");
+            return false;
+        }
+        vertex_buffer_staging.dirty = false;
+    }
+    if index_buffer_staging.dirty {
+        if !copy_buffer(index_buffer_staging.buffer, index_buffer.buffer, index_buffer.size) {
+            log_error("Failed to copy index staging buffer to device buffer");
+            return false;
+        }
+        index_buffer_staging.dirty = false;
+    }
+    return true;
+}
+
+update_per_frame_data :: (flight_frame_index: int) {
     per_frame_data: Per_Frame_Data;
 
     per_frame_data.values.time = xx now;
@@ -1405,17 +1559,14 @@ update_per_frame_data :: (queued_frame_index: int) {
         }
     }
 
-    memcpy(uniform_buffers[queued_frame_index].mapped, *per_frame_data, size_of(Per_Frame_Data));
+    memcpy(uniform_buffers[flight_frame_index].mapped, *per_frame_data, size_of(Per_Frame_Data));
 }
 
 draw_frame :: (device: VkDevice) -> bool {
-    // log("Frame %", frame_index);
+    flight_frame_index := frame_number % FRAMES_IN_FLIGHT;
+    swapchain_image_semaphore_index := frame_number % swapchain_images.count;
 
-    queued_frame_index := frame_index % MAX_QUEUED_FRAMES;
-    swapchain_image_semaphore_index := frame_index % swapchain_images.count;
-    frame_index += 1;
-
-    VK_CHECK(vkWaitForFences(device, 1, *frame_fences[queued_frame_index], VK_TRUE, U64_MAX));
+    VK_CHECK(vkWaitForFences(device, 1, *frame_fences[flight_frame_index], VK_TRUE, U64_MAX));
 
     swapchain_image_index: u32;
     result := vkAcquireNextImageKHR(device, swapchain, U64_MAX,
@@ -1437,17 +1588,23 @@ draw_frame :: (device: VkDevice) -> bool {
     // returns early preventing vkQueueSubmit from ever signaling the fence again. This seems
     // incredibly unlikely with double-buffering (since we use multiple fences), but could maybe
     // still happen in theory?
-    VK_CHECK(vkResetFences(device, 1, *frame_fences[queued_frame_index]));
+    VK_CHECK(vkResetFences(device, 1, *frame_fences[flight_frame_index]));
 
-    update_per_frame_data(queued_frame_index);
+    push_dynamic_mesh_data();
 
-    command_buffer := command_buffers[queued_frame_index];
+    if !sync_vertex_data_to_device(*vertex_data) return false;
+    update_per_frame_data(flight_frame_index);
+
+    command_buffer := command_buffers[flight_frame_index];
+    set_object_name(command_buffer, tprint("Command Buffer #%", flight_frame_index));  // implicit reset clears the name.. -_-
+    VK_CHECK(vkResetCommandPool(device, command_pools[flight_frame_index], 0));
+    set_object_name(command_buffer, tprint("Command Buffer #%", flight_frame_index));  // implicit reset clears the name.. -_-
 
     begin_info := VkCommandBufferBeginInfo.{
         flags = .ONE_TIME_SUBMIT_BIT  // will be immediately reused after submission (due to double/triple buffering)
     };
     VK_CHECK(vkBeginCommandBuffer(command_buffer, *begin_info));
-    set_object_name(command_buffer, tprint("Command Buffer #%", queued_frame_index));  // implicit reset clears the name.. -_-
+    set_object_name(command_buffer, tprint("Command Buffer #%", flight_frame_index));  // implicit reset clears the name.. -_-
 
     // // Clear frame.
     // subresource_range := VkImageSubresourceRange.{
@@ -1513,11 +1670,21 @@ draw_frame :: (device: VkDevice) -> bool {
         scissor := VkRect2D.{ extent=swapchain_extent };
         vkCmdSetScissor(command_buffer, 0, 1, *scissor);
 
-        vkCmdBindDescriptorSets(command_buffer, .GRAPHICS, pipeline_layout, 0, 1, *descriptor_sets[queued_frame_index], 0, null);
-        vkCmdBindVertexBuffers(command_buffer, 0, 1, *vertex_buffer, VkDeviceSize.[xx 0].data);
-        vkCmdBindIndexBuffer(command_buffer, index_buffer, 0, .UINT16);
-        vkCmdDrawIndexed(command_buffer, xx vertex_data.index_pools[Pool_Type.STATIC].count, 1, 0, 0, 0);
-        vkCmdDrawIndexed(command_buffer, xx vertex_data.index_pools[Pool_Type.DYNAMIC].count, 1, xx vertex_data.index_offsets[Pool_Type.DYNAMIC], xx vertex_data.vertex_offsets[Pool_Type.DYNAMIC], 0);
+        vkCmdBindDescriptorSets(command_buffer, .GRAPHICS, pipeline_layout, 0, 1, *descriptor_sets[flight_frame_index], 0, null);
+        vkCmdBindVertexBuffers(command_buffer, 0, 1, *vertex_buffer.buffer, VkDeviceSize.[xx 0].data);
+        vkCmdBindIndexBuffer(command_buffer, index_buffer.buffer, 0, .UINT16);
+        vkCmdDrawIndexed(command_buffer,
+            indexCount    = xx vertex_data.index_regions[Buffer_Region_Usage.STATIC].storage.count,
+            instanceCount = 1,
+            firstIndex    = 0,
+            vertexOffset  = 0,
+            firstInstance = 0);
+        vkCmdDrawIndexed(command_buffer,
+            indexCount    = xx vertex_data.index_regions[Buffer_Region_Usage.DYNAMIC].storage.count,
+            instanceCount = 1,
+            firstIndex    = xx (vertex_data.index_regions[Buffer_Region_Usage.DYNAMIC].offset / size_of(u16)),
+            vertexOffset  = xx (vertex_data.vertex_regions[Buffer_Region_Usage.DYNAMIC].offset / size_of(Vertex)),
+            firstInstance = 0);
     }
     vkCmdEndRenderPass(command_buffer);
 
@@ -1532,7 +1699,7 @@ draw_frame :: (device: VkDevice) -> bool {
         signalSemaphoreCount = 1,
         pSignalSemaphores    = *render_finished_semaphores[swapchain_image_semaphore_index],
     };
-    VK_CHECK(vkQueueSubmit(queue, 1, *submit_info, frame_fences[queued_frame_index]));
+    VK_CHECK(vkQueueSubmit(queue, 1, *submit_info, frame_fences[flight_frame_index]));
 
     present_info := VkPresentInfoKHR.{
         waitSemaphoreCount = 1,
