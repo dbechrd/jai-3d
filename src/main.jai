@@ -87,7 +87,12 @@ Mappable_Device_Buffer :: struct {
     mapped: *void;
     dirty: bool;
 }
-// texture_image_staging: Mappable_Device_Buffer;
+Image :: struct {
+    image: VkImage;
+    memory: VkDeviceMemory;
+}
+texture_image_staging: Mappable_Device_Buffer;  // this might need to be [..] in the future if we want to fill multiple images at once
+texture_image: Image;
 vertex_buffer: Device_Buffer;
 vertex_buffer_staging: Mappable_Device_Buffer;
 index_buffer: Device_Buffer;
@@ -323,7 +328,7 @@ main :: () {
 }
 
 init :: (vertex_data: *Indexed_Buffer) {
-    dont_resize_proc :: (mode: Allocator_Mode, size: s64, old_size: s64, old_memory: *void, allocator_data: *void) -> *void {
+    dont_resize_proc :: (mode: Allocator_Mode, size: int, old_size: int, old_memory: *void, allocator_data: *void) -> *void {
         // The reason we cannot let this resize is because then the GPU buffer will be the wrong size
         // and I'm too lazy to try to figure out how to dynamically recreate those buffers atm.
         log_error("Statically allocated pool tried to resize. Make it bigger!");
@@ -468,7 +473,8 @@ push_dynamic_mesh_data :: () {
 
 }
 
-VK_CHECK :: (result: VkResult, desc := "", $skip_return := false, loc := #caller_location, call := #caller_code) #expand {
+// Pass a pointer to intercept if you want to do manual clean-up instead of the macro auto-returning
+VK_CHECK :: (result: VkResult, desc := "", intercept: *VkResult = null, loc := #caller_location, call := #caller_code) #expand {
     if result != .SUCCESS {
         // Negative errors in Vulkan are generally non-recoverable.
         // Positive results are status codes (e.g. NOT_READY, TIMEOUT, INCOMPLETE) and should be handled by the application.
@@ -484,9 +490,13 @@ VK_CHECK :: (result: VkResult, desc := "", $skip_return := false, loc := #caller
         if desc then print_to_builder(*builder, " // %", desc);
         message := builder_to_string(*builder);
         log_error(message, loc=loc);
-        #if !skip_return {
+        if !intercept {
             return,invoker false;
         }
+    }
+
+    if intercept {
+        intercept.* = result;
     }
 }
 
@@ -1256,55 +1266,139 @@ find_memory_type :: (type_filter: u32, desired_properties: VkMemoryPropertyFlags
     return false;
 }
 
-// NOTE: If returns false, caller is responsible for ensuring buffer/buffer_memory are freed
-create_buffer :: (debug_name: string, size: int, usage: VkBufferUsageFlags, properties: VkMemoryPropertyFlags, buffer: *VkBuffer, buffer_memory: *VkDeviceMemory, loc := #caller_location) -> bool {
+create_buffer :: (debug_name: string, size: int, usage: VkBufferUsageFlags, properties: VkMemoryPropertyFlags, buffer: *$T/interface Device_Buffer, loc := #caller_location) -> bool {
+    buffer.size = size;
+
     buffer_create_info := VkBufferCreateInfo.{
-        size = xx size,
+        size = xx buffer.size,
         usage = usage,
         sharingMode = .EXCLUSIVE,
      // queueFamilyIndexCount = 0,
      // pQueueFamilyIndices = *u32,
     };
-    VK_CHECK(vkCreateBuffer(device, *buffer_create_info, null, buffer), loc=loc);
-    set_object_name(buffer.*, debug_name);
+    VK_CHECK(vkCreateBuffer(device, *buffer_create_info, null, *buffer.buffer), loc=loc);
+    set_object_name(buffer.buffer, debug_name);
 
     memory_requirements: VkMemoryRequirements;
-    vkGetBufferMemoryRequirements(device, buffer.*, *memory_requirements);
+    vkGetBufferMemoryRequirements(device, buffer.buffer, *memory_requirements);
 
     memory_found, memory_type_index := find_memory_type(memory_requirements.memoryTypeBits, properties, loc=loc);
     if !memory_found return false;
+
+    result: VkResult;
 
     memory_alloc_info := VkMemoryAllocateInfo.{
         allocationSize = memory_requirements.size,
         memoryTypeIndex = memory_type_index,
     };
-    VK_CHECK(vkAllocateMemory(device, *memory_alloc_info, null, buffer_memory));
-    set_object_name(buffer_memory.*, tprint("% Memory", debug_name));
-    VK_CHECK(vkBindBufferMemory(device, buffer.*, buffer_memory.*, 0), loc=loc);
+    VK_CHECK(vkAllocateMemory(device, *memory_alloc_info, null, *buffer.memory), intercept=*result);
+    if result != .SUCCESS {
+        destroy_buffer(buffer);
+        return false;
+    }
+    set_object_name(buffer.memory, tprint("% Memory", debug_name));
+
+    VK_CHECK(vkBindBufferMemory(device, buffer.buffer, buffer.memory, 0), intercept=*result);
+    if result != .SUCCESS {
+        destroy_buffer(buffer);
+        return false;
+    }
 
     return true;
+}
+
+destroy_buffer :: (buffer: *$T/interface Device_Buffer) {
+    vkDestroyBuffer(device, buffer.buffer, null);
+    vkFreeMemory(device, buffer.memory, null);
+    buffer.* = .{};
 }
 
 transfer_queue_begin :: (flight_frame_index: int) -> bool {
-    command_buffer := transfer_command_buffers[flight_frame_index];
-
     command_buffer_begin_info := VkCommandBufferBeginInfo.{
         flags = .ONE_TIME_SUBMIT_BIT,
     };
-    VK_CHECK(vkBeginCommandBuffer(command_buffer, *command_buffer_begin_info));
+    VK_CHECK(vkBeginCommandBuffer(transfer_command_buffers[flight_frame_index], *command_buffer_begin_info));
 
     return true;
 }
 
-transfer_queue_transfer :: (flight_frame_index: int, src: VkBuffer, dst: VkBuffer, size: s64) {
-    command_buffer := transfer_command_buffers[flight_frame_index];
-
-    copy_region := VkBufferCopy.{
+transfer_queue_copy_buffer_to_buffer :: (flight_frame_index: int, src: VkBuffer, dst: VkBuffer, size: int) {
+    buffer_copy := VkBufferCopy.{
         srcOffset = 0,
         dstOffset = 0,
         size = xx size,
     };
-    vkCmdCopyBuffer(command_buffer, src, dst, 1, *copy_region);
+    vkCmdCopyBuffer(transfer_command_buffers[flight_frame_index], src, dst, 1, *buffer_copy);
+}
+
+transfer_queue_copy_buffer_to_image :: (flight_frame_index: int, src: VkBuffer, dst: VkImage, width: int, height: int) {
+    buffer_image_copy := VkBufferImageCopy.{
+        bufferOffset      = 0,
+        bufferRowLength   = 0,
+        bufferImageHeight = 0,
+        imageSubresource  = VkImageSubresourceLayers.{
+            aspectMask     = .COLOR_BIT,
+            mipLevel       = 0,
+            baseArrayLayer = 0,
+            layerCount     = 1,
+        },
+        imageOffset       = .{},
+        imageExtent       = .{ xx width, xx height, 1 },
+    };
+    vkCmdCopyBufferToImage(transfer_command_buffers[flight_frame_index], src, dst, .TRANSFER_DST_OPTIMAL, 1, *buffer_image_copy);
+}
+
+transfer_queue_transition_image_layout :: (flight_frame_index: int, image: VkImage, format: VkFormat, old_layout: VkImageLayout, new_layout: VkImageLayout) -> bool {
+    src_access_mask: VkAccessFlagBits;
+    dst_access_mask: VkAccessFlagBits;
+    src_stage: VkPipelineStageFlags;
+    dst_stage: VkPipelineStageFlags;
+
+    if (old_layout == .UNDEFINED && new_layout == .TRANSFER_DST_OPTIMAL) {
+        src_access_mask = 0;
+        dst_access_mask = .TRANSFER_WRITE_BIT;
+        src_stage = .TOP_OF_PIPE_BIT;
+        dst_stage = .TRANSFER_BIT;
+    } else if (old_layout == .TRANSFER_DST_OPTIMAL && new_layout == .SHADER_READ_ONLY_OPTIMAL) {
+        src_access_mask = .TRANSFER_WRITE_BIT;
+        dst_access_mask = .SHADER_READ_BIT;
+        src_stage = .TRANSFER_BIT;
+        dst_stage = .FRAGMENT_SHADER_BIT;
+    } else {
+        log_error("Unsupported image layout transition: % -> %", old_layout, new_layout);
+        return false;
+    }
+
+    image_memory_barrier := VkImageMemoryBarrier.{
+        srcAccessMask       = src_access_mask,
+        dstAccessMask       = dst_access_mask,
+        oldLayout           = old_layout,
+        newLayout           = new_layout,
+        srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        image               = image,
+        subresourceRange    = VkImageSubresourceRange.{
+            aspectMask     = .COLOR_BIT,
+            baseMipLevel   = 0,
+            levelCount     = 1,
+            baseArrayLayer = 0,
+            layerCount     = 1,
+        },
+    };
+    vkCmdPipelineBarrier(
+        commandBuffer            = transfer_command_buffers[flight_frame_index],
+        srcStageMask             = src_stage,
+        dstStageMask             = dst_stage,
+        dependencyFlags          = 0, // or .BY_REGION_BIT for reads to partial writes??
+        memoryBarrierCount       = 0,
+        pMemoryBarriers          = null, //*VkMemoryBarrier,
+        bufferMemoryBarrierCount = 0,
+        pBufferMemoryBarriers    = null, //*VkBufferMemoryBarrier,
+        imageMemoryBarrierCount  = 1,
+        pImageMemoryBarriers     = *image_memory_barrier
+    );
+
+    return true;
 }
 
 transfer_queue_submit :: (flight_frame_index: int, $initial_fill := false) -> bool {
@@ -1336,23 +1430,18 @@ transfer_queue_submit :: (flight_frame_index: int, $initial_fill := false) -> bo
 }
 
 create_staged_buffer :: (debug_name: string, usage: VkBufferUsageFlags, buffer_regions: [] Buffer_Region($T), device_buffer: *Device_Buffer, device_buffer_staging: *Mappable_Device_Buffer) -> bool {
-    device_buffer_staging.size = 0;
+    buffer_size := 0;
     for buffer_regions {
-        device_buffer_staging.size += it.storage.allocated;
+        buffer_size += it.storage.allocated;
     }
-    device_buffer_staging.size *= size_of(T);
+    buffer_size *= size_of(T);
 
-    if !create_buffer(tprint("% (staging)", debug_name), device_buffer_staging.size,
-            .TRANSFER_SRC_BIT,
-            .HOST_VISIBLE_BIT | .HOST_COHERENT_BIT,
-            *device_buffer_staging.buffer, *device_buffer_staging.memory)
+    if !create_buffer(tprint("% (staging)", debug_name), buffer_size, .TRANSFER_SRC_BIT,
+            .HOST_VISIBLE_BIT | .HOST_COHERENT_BIT, device_buffer_staging)
         return false;
 
-    device_buffer.size = device_buffer_staging.size;
-
-    if !create_buffer(tprint("% (device)", debug_name), device_buffer.size,
-            .TRANSFER_DST_BIT | usage,
-            .DEVICE_LOCAL_BIT, *device_buffer.buffer, *device_buffer.memory)
+    if !create_buffer(tprint("% (device)", debug_name), buffer_size, .TRANSFER_DST_BIT | usage,
+            .DEVICE_LOCAL_BIT, device_buffer)
         return false;
 
     VK_CHECK(vkMapMemory(device, device_buffer_staging.memory, 0, xx device_buffer_staging.size, 0, *device_buffer_staging.mapped));
@@ -1367,19 +1456,14 @@ create_staged_buffer :: (debug_name: string, usage: VkBufferUsageFlags, buffer_r
         offset += pool_size;
     }
 
-    transfer_queue_transfer(0, device_buffer_staging.buffer, device_buffer.buffer, device_buffer.size);
+    transfer_queue_copy_buffer_to_buffer(0, device_buffer_staging.buffer, device_buffer.buffer, device_buffer.size);
 
     return true;
 }
 
 destroy_staged_buffer :: (device_buffer: *Device_Buffer, device_buffer_staging: *Mappable_Device_Buffer) {
-    vkDestroyBuffer(device, device_buffer.buffer, null);
-    vkFreeMemory(device, device_buffer.memory, null);
-    device_buffer.* = .{};
-
-    vkDestroyBuffer(device, device_buffer_staging.buffer, null);
-    vkFreeMemory(device, device_buffer_staging.memory, null);
-    device_buffer_staging.* = .{};
+    destroy_buffer(device_buffer);
+    destroy_buffer(device_buffer_staging);
 }
 
 // create_texture_image_staging_buffer :: () -> bool {
@@ -1393,8 +1477,7 @@ destroy_staged_buffer :: (device_buffer: *Device_Buffer, device_buffer_staging: 
 // }
 
 create_image :: (debug_name: string, width: int, height: int, format: VkFormat, tiling: VkImageTiling,
-        usage: VkImageUsageFlags, properties: VkMemoryPropertyFlags, image: *VkImage,
-        memory: *VkDeviceMemory) -> bool
+        usage: VkImageUsageFlags, properties: VkMemoryPropertyFlags, image: *Image) -> bool
 {
     image_create_info := VkImageCreateInfo.{
         // flags                 =  VkImageCreateFlags,
@@ -1412,11 +1495,11 @@ create_image :: (debug_name: string, width: int, height: int, format: VkFormat, 
         initialLayout         =  .UNDEFINED,
     };
 
-    VK_CHECK(vkCreateImage(device, *image_create_info, null, image));
-    set_object_name(image.*, debug_name);
+    VK_CHECK(vkCreateImage(device, *image_create_info, null, *image.image));
+    set_object_name(image.image, debug_name);
 
     memory_requirements: VkMemoryRequirements;
-    vkGetImageMemoryRequirements(device, image.*, *memory_requirements);
+    vkGetImageMemoryRequirements(device, image.image, *memory_requirements);
 
     success, memory_type_index := find_memory_type(memory_requirements.memoryTypeBits, properties);
     if !success return false;
@@ -1425,9 +1508,15 @@ create_image :: (debug_name: string, width: int, height: int, format: VkFormat, 
         allocationSize = memory_requirements.size,
         memoryTypeIndex = memory_type_index,
     };
-    VK_CHECK(vkAllocateMemory(device, *memory_allocate_info, null, memory));
-    VK_CHECK(vkBindImageMemory(device, image.*, memory.*, 0));
+    VK_CHECK(vkAllocateMemory(device, *memory_allocate_info, null, *image.memory));
+    VK_CHECK(vkBindImageMemory(device, image.image, image.memory, 0));
     return true;
+}
+
+destroy_image :: (image: *Image) {
+    vkDestroyImage(device, image.image, null);
+    vkFreeMemory(device, image.memory, null);
+    image.* = .{};
 }
 
 create_texture_image :: (filepath: string) -> bool {
@@ -1436,29 +1525,31 @@ create_texture_image :: (filepath: string) -> bool {
     if !pixels return false;
     defer stbi_image_free(pixels);
 
-    texture_image_staging: Mappable_Device_Buffer;
-    texture_image_staging.size = w * h * xx STBI.rgb_alpha;
-    if !create_buffer(tprint("Texture Image Staging Buffer (%)", filepath), texture_image_staging.size,
+    image_size := w * h * xx STBI.rgb_alpha;
+    if !create_buffer(tprint("Texture Image Staging Buffer (%)", filepath), image_size,
             .TRANSFER_SRC_BIT, .HOST_VISIBLE_BIT | .HOST_COHERENT_BIT,
-            *texture_image_staging.buffer, *texture_image_staging.memory)
+            *texture_image_staging)
         return false;
 
     VK_CHECK(vkMapMemory(device, texture_image_staging.memory, 0, xx texture_image_staging.size, 0, *texture_image_staging.mapped));
     memcpy(texture_image_staging.mapped, pixels, texture_image_staging.size);
     vkUnmapMemory(device, texture_image_staging.memory);
 
-    texture_image: VkImage;
-    texture_image_memory: VkDeviceMemory;
     if !create_image(tprint("Texture Image (%)", filepath), w, h, .R8G8B8A8_SRGB, .OPTIMAL,
-            .TRANSFER_DST_BIT | .SAMPLED_BIT, .DEVICE_LOCAL_BIT, *texture_image, *texture_image_memory)
+            .TRANSFER_DST_BIT | .SAMPLED_BIT, .DEVICE_LOCAL_BIT, *texture_image)
+        return false;
+
+    if !transfer_queue_transition_image_layout(0, texture_image.image, .R8G8B8A8_SRGB, .UNDEFINED, .TRANSFER_DST_OPTIMAL)
+        return false;
+    transfer_queue_copy_buffer_to_image(0, texture_image_staging.buffer, texture_image.image, w, h);
+    if !transfer_queue_transition_image_layout(0, texture_image.image, .R8G8B8A8_SRGB, .TRANSFER_DST_OPTIMAL, .SHADER_READ_ONLY_OPTIMAL)
         return false;
 
     return true;
 }
 
 destroy_texture_image :: () {
-    // vkFreeMemory(device, texture_image_memory, null);
-    // vkDestroyImage(device, texture_image, null);
+    destroy_image(*texture_image);
 }
 
 create_vertex_buffer :: () -> bool {
@@ -1482,8 +1573,8 @@ destroy_index_buffer :: () {
 create_uniform_buffers :: () -> bool {
     for * uniform_buffers {
         it.size = size_of(Per_Frame_Data);
-        if !create_buffer("Uniform Buffer", it.size, .UNIFORM_BUFFER_BIT, .HOST_VISIBLE_BIT | .HOST_COHERENT_BIT,
-                *it.buffer, *it.memory)
+        if !create_buffer("Uniform Buffer", size_of(Per_Frame_Data), .UNIFORM_BUFFER_BIT,
+                .HOST_VISIBLE_BIT | .HOST_COHERENT_BIT, it)
             return false;
         log("Created uniform buffer: % (% bytes)", it.buffer, it.size);
         VK_CHECK(vkMapMemory(device, it.memory, 0, xx it.size, 0, *it.mapped));
@@ -1494,9 +1585,7 @@ create_uniform_buffers :: () -> bool {
 
 destroy_uniform_buffers :: () {
     for * uniform_buffers {
-        vkDestroyBuffer(device, it.buffer, null);
-        vkFreeMemory(device, it.memory, null);
-        it.* = {};
+        destroy_buffer(it);
     }
 }
 
@@ -1604,11 +1693,11 @@ sync_vertex_data_to_device :: (flight_frame_index: int, vertex_data: *Indexed_Bu
     if dirty {
         if !transfer_queue_begin(flight_frame_index) return false;
         if vertex_buffer_staging.dirty {
-            transfer_queue_transfer(flight_frame_index, vertex_buffer_staging.buffer, vertex_buffer.buffer, vertex_buffer.size);
+            transfer_queue_copy_buffer_to_buffer(flight_frame_index, vertex_buffer_staging.buffer, vertex_buffer.buffer, vertex_buffer.size);
             vertex_buffer_staging.dirty = false;
         }
         if index_buffer_staging.dirty {
-            transfer_queue_transfer(flight_frame_index, index_buffer_staging.buffer, index_buffer.buffer, index_buffer.size);
+            transfer_queue_copy_buffer_to_buffer(flight_frame_index, index_buffer_staging.buffer, index_buffer.buffer, index_buffer.size);
             index_buffer_staging.dirty = false;
         }
         if !transfer_queue_submit(flight_frame_index) return false;
@@ -1685,10 +1774,10 @@ draw_frame :: (device: VkDevice) -> bool {
     // still happen in theory?
     VK_CHECK(vkResetFences(device, 1, *frame_fences[flight_frame_index]));
     VK_CHECK(vkResetCommandPool(device, transfer_command_pools[flight_frame_index], 0));
+    set_object_name(transfer_command_buffers[flight_frame_index], tprint("Transfer Command Buffer #%", flight_frame_index));  // resetting the pool clears the buffer names.. -_-
+    destroy_buffer(*texture_image_staging);  // todo: if we make this an array, we would only free things if they're still in the array..
     VK_CHECK(vkResetCommandPool(device, render_command_pools[flight_frame_index], 0));
-    // resetting the pool clears the buffer names.. -_-
-    set_object_name(transfer_command_buffers[flight_frame_index], tprint("Transfer Command Buffer #%", flight_frame_index));
-    set_object_name(render_command_buffers[flight_frame_index], tprint("Render Command Buffer #%", flight_frame_index));
+    set_object_name(render_command_buffers[flight_frame_index], tprint("Render Command Buffer #%", flight_frame_index));  // resetting the pool clears the buffer names.. -_-
 
     push_dynamic_mesh_data();
 
