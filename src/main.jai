@@ -256,12 +256,7 @@ main :: () {
         last_frame_start = timer;
         now += delta_time;
         fps = 1.0 / xx delta_time;
-        if now < 1.0 {
-            // delay FPS smoothing during the first second while things are warming up
-            smooth_fps = fps;
-        } else {
-            smooth_fps = smooth_fps * 0.9999 + fps * 0.0001;
-        }
+        smooth_fps = smooth_fps * 0.999 + fps * 0.001;
 
         // if frame_number % 100 == 0 {
         //     log("frame: %, elapsed_ms: %, fps: %, smooth_fps: %", frame_number, delta_time * 1000, fps, smooth_fps);
@@ -593,6 +588,7 @@ create_instance :: () -> bool {
         ppEnabledExtensionNames = extensions.data,
     };
 
+    result: VkResult;
     #if DEBUG {
         // TODO: Use VK_EXT_debug_utils if supported
         debug_create_info := create_info;
@@ -600,7 +596,7 @@ create_instance :: () -> bool {
         // debug_create_info.ppEnabledLayerNames = *u8.["VK_LAYER_LUNARG_standard_validation"].data;  // deprecated
         debug_create_info.ppEnabledLayerNames = *u8.["VK_LAYER_KHRONOS_validation"].data;
 
-        result := vkCreateInstance(*debug_create_info, null, *instance);
+        result = vkCreateInstance(*debug_create_info, null, *instance);
         if result == .SUCCESS {
             vkCreateDebugReportCallbackEXT = xx vkGetInstanceProcAddr(instance, "vkCreateDebugReportCallbackEXT");
             vkDestroyDebugReportCallbackEXT = xx vkGetInstanceProcAddr(instance, "vkDestroyDebugReportCallbackEXT");
@@ -632,8 +628,14 @@ create_instance :: () -> bool {
             }
         } else if result == .VK_ERROR_LAYER_NOT_PRESENT {
             log_error("Vulkan debug layer initialization failed: %. Trying non-debug mode.", result);
+        }
+
+        if !instance {
+            // On failure, try to create a regular, non-debug instance
             result = vkCreateInstance(*create_info, null, *instance);
         }
+    } else {
+        result = vkCreateInstance(*create_info, null, *instance);
     }
 
     // TODO: if result == .VK_ERROR_EXTENSION_NOT_PRESENT then call vkEnumerateInstanceExtensionProperties() and compare to report which one does not exist
