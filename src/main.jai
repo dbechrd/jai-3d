@@ -28,6 +28,7 @@
 #import "Vulkan";
 #import "Math";
 #import "File";
+#import "stb_image";
 
 #import "Window_Creation";
 #import "Input";
@@ -86,6 +87,7 @@ Mappable_Device_Buffer :: struct {
     mapped: *void;
     dirty: bool;
 }
+// texture_image_staging: Mappable_Device_Buffer;
 vertex_buffer: Device_Buffer;
 vertex_buffer_staging: Mappable_Device_Buffer;
 index_buffer: Device_Buffer;
@@ -219,6 +221,9 @@ main :: () {
     push_static_mesh_data();
 
     if !transfer_queue_begin(0) return;
+
+    if !create_texture_image("assets/textures/benrath.jpg") return;
+    defer destroy_texture_image();
 
     if !create_vertex_buffer() return;
     defer destroy_vertex_buffer();
@@ -704,7 +709,7 @@ create_device :: () -> bool {
                 if transfer_supported {
                     physical_device = it_physical_device;
                     render_queue_family_index = xx it_index;
-                    log("Queue family #% supported transfer. Queue family #% supports present and graphics. Let's use those.", transfer_queue_family_index, render_queue_family_index);
+                    log("Queue family #% supports transfer. Queue family #% supports present and graphics. Let's use those.", transfer_queue_family_index, render_queue_family_index);
                     break it_physical_device;
                 }
             }
@@ -1330,21 +1335,22 @@ transfer_queue_submit :: (flight_frame_index: int, $initial_fill := false) -> bo
     return true;
 }
 
-create_staged_buffer :: (usage: VkBufferUsageFlags, buffer_regions: [] Buffer_Region($T), device_buffer: *Device_Buffer, device_buffer_staging: *Mappable_Device_Buffer) -> bool {
+create_staged_buffer :: (debug_name: string, usage: VkBufferUsageFlags, buffer_regions: [] Buffer_Region($T), device_buffer: *Device_Buffer, device_buffer_staging: *Mappable_Device_Buffer) -> bool {
     device_buffer_staging.size = 0;
     for buffer_regions {
         device_buffer_staging.size += it.storage.allocated;
     }
     device_buffer_staging.size *= size_of(T);
 
-    if !create_buffer("Vertex Buffer (staging)", device_buffer_staging.size,
+    if !create_buffer(tprint("% (staging)", debug_name), device_buffer_staging.size,
             .TRANSFER_SRC_BIT,
-            .HOST_VISIBLE_BIT | .HOST_COHERENT_BIT, *device_buffer_staging.buffer, *device_buffer_staging.memory)
+            .HOST_VISIBLE_BIT | .HOST_COHERENT_BIT,
+            *device_buffer_staging.buffer, *device_buffer_staging.memory)
         return false;
 
     device_buffer.size = device_buffer_staging.size;
 
-    if !create_buffer("Vertex Buffer (device)", device_buffer.size,
+    if !create_buffer(tprint("% (device)", debug_name), device_buffer.size,
             .TRANSFER_DST_BIT | usage,
             .DEVICE_LOCAL_BIT, *device_buffer.buffer, *device_buffer.memory)
         return false;
@@ -1369,13 +1375,94 @@ create_staged_buffer :: (usage: VkBufferUsageFlags, buffer_regions: [] Buffer_Re
 destroy_staged_buffer :: (device_buffer: *Device_Buffer, device_buffer_staging: *Mappable_Device_Buffer) {
     vkDestroyBuffer(device, device_buffer.buffer, null);
     vkFreeMemory(device, device_buffer.memory, null);
+    device_buffer.* = .{};
 
     vkDestroyBuffer(device, device_buffer_staging.buffer, null);
     vkFreeMemory(device, device_buffer_staging.memory, null);
+    device_buffer_staging.* = .{};
+}
+
+// create_texture_image_staging_buffer :: () -> bool {
+
+// }
+
+// destroy_texture_image_staging_buffer :: () {
+//     //vkDestroyBuffer(device, texture_image_staging.buffer, null);
+//     //vkFreeMemory(device, texture_image_staging.memory, null);
+//     //texture_image_staging = .{};
+// }
+
+create_image :: (debug_name: string, width: int, height: int, format: VkFormat, tiling: VkImageTiling,
+        usage: VkImageUsageFlags, properties: VkMemoryPropertyFlags, image: *VkImage,
+        memory: *VkDeviceMemory) -> bool
+{
+    image_create_info := VkImageCreateInfo.{
+        // flags                 =  VkImageCreateFlags,
+        imageType             =  ._2D,
+        format                =  format,
+        extent                =  VkExtent3D.{ width=xx width, height=xx height, depth=1 },
+        mipLevels             =  1,
+        arrayLayers           =  1,
+        samples               =  ._1_BIT,
+        tiling                =  tiling,
+        usage                 =  usage,
+        sharingMode           =  .EXCLUSIVE,
+        // queueFamilyIndexCount =  u32,
+        // pQueueFamilyIndices   = *u32,  // only useful if sharingMode is CONCURRENT
+        initialLayout         =  .UNDEFINED,
+    };
+
+    VK_CHECK(vkCreateImage(device, *image_create_info, null, image));
+    set_object_name(image.*, debug_name);
+
+    memory_requirements: VkMemoryRequirements;
+    vkGetImageMemoryRequirements(device, image.*, *memory_requirements);
+
+    success, memory_type_index := find_memory_type(memory_requirements.memoryTypeBits, properties);
+    if !success return false;
+
+    memory_allocate_info := VkMemoryAllocateInfo.{
+        allocationSize = memory_requirements.size,
+        memoryTypeIndex = memory_type_index,
+    };
+    VK_CHECK(vkAllocateMemory(device, *memory_allocate_info, null, memory));
+    VK_CHECK(vkBindImageMemory(device, image.*, memory.*, 0));
+    return true;
+}
+
+create_texture_image :: (filepath: string) -> bool {
+    w, h, channels: s32;
+    pixels := stbi_load(filepath.data, *w, *h, *channels, xx STBI.rgb_alpha);
+    if !pixels return false;
+    defer stbi_image_free(pixels);
+
+    texture_image_staging: Mappable_Device_Buffer;
+    texture_image_staging.size = w * h * xx STBI.rgb_alpha;
+    if !create_buffer(tprint("Texture Image Staging Buffer (%)", filepath), texture_image_staging.size,
+            .TRANSFER_SRC_BIT, .HOST_VISIBLE_BIT | .HOST_COHERENT_BIT,
+            *texture_image_staging.buffer, *texture_image_staging.memory)
+        return false;
+
+    VK_CHECK(vkMapMemory(device, texture_image_staging.memory, 0, xx texture_image_staging.size, 0, *texture_image_staging.mapped));
+    memcpy(texture_image_staging.mapped, pixels, texture_image_staging.size);
+    vkUnmapMemory(device, texture_image_staging.memory);
+
+    texture_image: VkImage;
+    texture_image_memory: VkDeviceMemory;
+    if !create_image(tprint("Texture Image (%)", filepath), w, h, .R8G8B8A8_SRGB, .OPTIMAL,
+            .TRANSFER_DST_BIT | .SAMPLED_BIT, .DEVICE_LOCAL_BIT, *texture_image, *texture_image_memory)
+        return false;
+
+    return true;
+}
+
+destroy_texture_image :: () {
+    // vkFreeMemory(device, texture_image_memory, null);
+    // vkDestroyImage(device, texture_image, null);
 }
 
 create_vertex_buffer :: () -> bool {
-    result := create_staged_buffer(.VERTEX_BUFFER_BIT, vertex_data.vertex_regions, *vertex_buffer, *vertex_buffer_staging);
+    result := create_staged_buffer("Vertex Buffer", .VERTEX_BUFFER_BIT, vertex_data.vertex_regions, *vertex_buffer, *vertex_buffer_staging);
     return result;
 }
 
@@ -1384,7 +1471,7 @@ destroy_vertex_buffer :: () {
 }
 
 create_index_buffer :: () -> bool {
-    result := create_staged_buffer(.INDEX_BUFFER_BIT, vertex_data.index_regions, *index_buffer, *index_buffer_staging);
+    result := create_staged_buffer("Index Buffer", .INDEX_BUFFER_BIT, vertex_data.index_regions, *index_buffer, *index_buffer_staging);
     return result;
 }
 
@@ -1846,9 +1933,9 @@ _set_object_name_helper :: (object_type: VkObjectType) #expand {
     if vkSetDebugUtilsObjectNameEXT {
         name := tprint("@ %", `name);
         result := vkSetDebugUtilsObjectNameEXT(device, VkDebugUtilsObjectNameInfoEXT.[{ objectType=object_type, objectHandle=xx `object, pObjectName=name.data }].data);
-        // if result != .SUCCESS {
-        //     log_error("set_object_name failed for object_type: %", object_type);
-        // }
+        if result != .SUCCESS {
+            log_error("set_object_name failed for object_type: %", object_type);
+        }
     }
 }
 set_object_name :: inline (object: VkInstance           , name: string) { #if DEBUG { _set_object_name_helper(.INSTANCE             ); } }
