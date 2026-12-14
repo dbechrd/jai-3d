@@ -54,12 +54,14 @@ window_size := VkExtent2D.{ 1600, 900 };
 instance: VkInstance;
 surface: VkSurfaceKHR;
 physical_device: VkPhysicalDevice;
+physical_device_properties: VkPhysicalDeviceProperties;
 device: VkDevice;
 
 transfer_queue_family_index: u32;
 render_queue_family_index: u32;
 transfer_queue: VkQueue;
 render_queue: VkQueue;
+sampler: VkSampler;
 
 MAX_PRESENT_MODE_COUNT :: 6; // At the moment in spec
 surface_format: VkSurfaceFormatKHR;
@@ -90,6 +92,7 @@ Mappable_Device_Buffer :: struct {
 Image :: struct {
     image: VkImage;
     memory: VkDeviceMemory;
+    view: VkImageView;
 }
 texture_image_staging: Mappable_Device_Buffer;  // this might need to be [..] in the future if we want to fill multiple images at once
 texture_image: Image;
@@ -113,14 +116,9 @@ render_finished_semaphores: [] VkSemaphore;    // array of [swapchain_images.cou
 Vertex :: struct {
     position: Vector3;
     color: Vector4;
+    uv: Vector2;
 };
-// vertex_pool
-//   static vertices
-//     mesh 1
-//     mesh 2
-//   dynamic vertices
-//     mesh 1
-//     mesh 2
+
 Buffer_Region_Usage :: enum {
     STATIC;
     DYNAMIC;
@@ -136,6 +134,12 @@ Indexed_Buffer :: struct {
     vertex_regions: [Buffer_Region_Usage.Count] Buffer_Region(Vertex);
     index_regions:  [Buffer_Region_Usage.Count] Buffer_Region(u16);
 }
+// static vertices
+//   mesh 1
+//   mesh 2
+// dynamic vertices
+//   mesh 1
+//   mesh 2
 vertex_data: Indexed_Buffer;
 
 Per_Frame_Data :: struct {
@@ -215,6 +219,9 @@ main :: () {
 
     if !create_framebuffers() return;
     defer destroy_framebuffers();
+
+    if !create_texture_sampler() return;
+    defer destroy_texture_sampler();
 
     if !create_command_pools_and_barriers() return;
     defer destroy_command_pools_and_barriers();
@@ -362,11 +369,15 @@ reset_dynamic_regions :: (buffer: Indexed_Buffer) {
     }
 }
 
-push_quad :: (usage: Buffer_Region_Usage, p0: Vector3, p1: Vector3, p2: Vector3, p3: Vector3, c0: Vector4, c1: Vector4, c2: Vector4, c3: Vector4) {
+push_quad :: (usage: Buffer_Region_Usage,
+        p0: Vector3, p1: Vector3, p2: Vector3, p3: Vector3,
+        c0: Vector4 = {}, c1: Vector4 = {}, c2: Vector4 = {}, c3: Vector4 = {},
+        uv0: Vector2 = { 0, 0 }, uv1: Vector2 = { 1, 0 }, uv2: Vector2 = { 1, 1 }, uv3: Vector2 = { 0, 1 }
+) {
     vertex_region := *vertex_data.vertex_regions[usage];
     index_region  := *vertex_data.index_regions[usage];
 
-    array_add(*vertex_region.storage, {p0, c0}, {p1, c1}, {p2, c2}, {p3, c3});
+    array_add(*vertex_region.storage, {p0, c0, uv0}, {p1, c1, uv1}, {p2, c2, uv2}, {p3, c3, uv3});
     vertex_region.dirty = true;
 
     base := index_region.storage.count/6*4;
@@ -380,10 +391,10 @@ push_quad :: (usage: Buffer_Region_Usage, p0: Vector3, p1: Vector3, p2: Vector3,
 
 push_quad :: (usage: Buffer_Region_Usage, center: Vector3, extents: Vector2, color: Vector4) {
     push_quad(usage,
-        center,
         center + {         0, extents.y, 0 },
         center + { extents.x, extents.y, 0 },
         center + { extents.x,         0, 0 },
+        center,
         color, color, color, color);
 }
 
@@ -393,30 +404,26 @@ push_static_mesh_data :: () {
                        { 1.0, 0.0, -1.0},
                        { 1.0, 0.0,  1.0},
                        {-1.0, 0.0,  1.0},
-                       {0.3, 0.3, 0.4, 1.0},
-                       {0.3, 0.3, 0.4, 1.0},
-                       {0.3, 0.3, 0.4, 1.0},
-                       {0.3, 0.3, 0.4, 1.0});
+                       {0.2, 0.2, 0.3, 1.0},
+                       {0.2, 0.2, 0.3, 1.0},
+                       {0.2, 0.2, 0.3, 1.0},
+                       {0.2, 0.2, 0.3, 1.0},);
 
     // big square
     push_quad(.STATIC, {-0.5, 1.0, 0.5},
                        { 0.5, 1.0, 0.5},
                        { 0.5, 0.0, 0.5},
-                       {-0.5, 0.0, 0.5},
-                       {1.0, 0.0, 0.0, 1.0},
-                       {0.0, 1.0, 0.0, 1.0},
-                       {0.0, 0.0, 1.0, 1.0},
-                       {1.0, 1.0, 1.0, 1.0});
+                       {-0.5, 0.0, 0.5},);
 
     // closer small square
     push_quad(.STATIC, {-0.2, 0.5, 0.7},
                        { 0.2, 0.5, 0.7},
                        { 0.2, 0.0, 0.7},
                        {-0.2, 0.0, 0.7},
-                       {0.6, 0.6, 0.6, 0.3},
-                       {0.6, 0.6, 0.6, 0.3},
-                       {0.6, 0.6, 0.6, 0.3},
-                       {0.6, 0.6, 0.6, 0.3});
+                       {0.8, 0.8, 0.8, 0.3},
+                       {0.8, 0.8, 0.8, 0.3},
+                       {0.8, 0.8, 0.8, 0.3},
+                       {0.8, 0.8, 0.8, 0.3},);
 }
 
 push_dynamic_mesh_data :: () {
@@ -428,7 +435,7 @@ push_dynamic_mesh_data :: () {
     //                     {0.7, 0.3, 0.4, 1.0},
     //                     {0.7, 0.3, 0.4, 1.0},
     //                     {0.7, 0.3, 0.4, 1.0},
-    //                     {0.7, 0.3, 0.4, 1.0});
+    //                     {0.7, 0.3, 0.4, 1.0},);
 
     // fps squares
     bottom_left := Vector2.{ -0.1, 1.1 };
@@ -700,10 +707,10 @@ create_device :: () -> bool {
         }
 
         for queue_families {
-            present_supported := VK_FALSE;
-            vkGetPhysicalDeviceSurfaceSupportKHR(it_physical_device, xx it_index, surface, *present_supported);
+            surface_supported := VK_FALSE;
+            VK_CHECK(vkGetPhysicalDeviceSurfaceSupportKHR(it_physical_device, xx it_index, surface, *surface_supported));
 
-            if !physical_device && present_supported && (it.queueFlags & .GRAPHICS_BIT) {
+            if !physical_device && surface_supported && (it.queueFlags & .GRAPHICS_BIT) {
                 // Look for a transfer queue on the same device
                 transfer_supported := false;
                 if it.queueFlags & .TRANSFER_BIT {
@@ -733,6 +740,19 @@ create_device :: () -> bool {
         return false;
     }
 
+    vkGetPhysicalDeviceProperties(physical_device, *physical_device_properties);
+
+    physical_device_features: VkPhysicalDeviceFeatures2;
+    vkGetPhysicalDeviceFeatures2(physical_device, *physical_device_features);
+
+    features_to_use := VkPhysicalDeviceFeatures2.{
+        features = VkPhysicalDeviceFeatures.{
+            samplerAnisotropy = physical_device_features.features.samplerAnisotropy,
+        },
+    };
+
+    log("Physical device features:\n%", physical_device_features.features);
+
     // Create a logical device and queue
     queue_create_info := VkDeviceQueueCreateInfo.{
         queueFamilyIndex = render_queue_family_index,
@@ -750,6 +770,7 @@ create_device :: () -> bool {
         enabledExtensionCount   = enabled_extensions.count,
         ppEnabledExtensionNames = enabled_extensions.data,
         pEnabledFeatures        = null,  // this field is deprecated in vulkan 1.1, superseded by vkGetPhysicalDeviceFeatures2(), passed via DeviceCreateInfo.pNext
+        pNext                   = *features_to_use,
     };
 
     VK_CHECK(vkCreateDevice(physical_device, *device_create_info, null, *device));
@@ -772,14 +793,23 @@ destroy_device :: () {
 }
 
 create_swapchain_and_image_views :: () -> bool {
-    // Use first available format
-    surface_format.format = .B8G8R8A8_UNORM;
     surface_formats, result := vkGetPhysicalDeviceSurfaceFormatsKHR(physical_device, surface,, temp);
-    if result == .SUCCESS && surface_formats[0].format != .UNDEFINED {
-        surface_format.format = surface_formats[0].format;
-    } else {
-        log_warning("Querying physical device surface formats failed: %. Falling back on B8G8R8A8_UNORM.", result);
+    if result != .SUCCESS {
+        log_error("Querying physical device surface formats failed: %.", result);
+        return false;
     }
+
+    // Highly prefer SRGB
+    for surface_formats {
+        if it.format == .B8G8R8A8_SRGB && it.colorSpace == .COLOR_SPACE_SRGB_NONLINEAR_KHR {
+            // surface_format.format = it.format;
+        }
+    }
+    if surface_format.format == .UNDEFINED {
+        log_warning("Unable to find B8G8R8A8_SRGB format. Falling back on B8G8R8A8_UNORM. Formats: %", surface_formats);
+        surface_format.format = .B8G8R8A8_UNORM; //surface_formats[0].format;
+    }
+    log("Surface format is %", surface_format.format);
 
     // Use mailbox if possible, otherwise FIFO
     present_mode: VkPresentModeKHR = .FIFO_KHR;
@@ -841,6 +871,7 @@ create_swapchain_and_image_views :: () -> bool {
     image_view_create_info := VkImageViewCreateInfo.{
         viewType = ._2D,
         format = swapchain_create_info.imageFormat,
+        // components = .{},  // default init to IDENTITY
         subresourceRange = {
             aspectMask     = .COLOR_BIT,
             baseMipLevel   = 0,
@@ -848,12 +879,6 @@ create_swapchain_and_image_views :: () -> bool {
             baseArrayLayer = 0,
             layerCount     = 1,
         },
-        components = {
-            r = .IDENTITY,
-            g = .IDENTITY,
-            b = .IDENTITY,
-            a = .IDENTITY,
-        }
     };
 
     swapchain_image_views = NewArray(swapchain_images.count, VkImageView, initialize=false);
@@ -969,10 +994,18 @@ create_graphics_pipeline :: () -> bool {
                 descriptorType     = .UNIFORM_BUFFER,
                 descriptorCount    = 1,  // >1 for arrays, e.g. bone transform buffers
                 stageFlags         = .VERTEX_BIT | .FRAGMENT_BIT,
-                //pImmutableSamplers = *VkSampler,  // "for image samplers"?
+                //pImmutableSamplers = *VkSampler,
+            },{
+                binding            = 1,
+                descriptorType     = .COMBINED_IMAGE_SAMPLER,
+                descriptorCount    = 1,
+                stageFlags         = .FRAGMENT_BIT,
+                //pImmutableSamplers = *VkSampler,
             }].data,
         //---------------------------------------
-        bindingCount = 1,  // ^MUST MATCH ARRAY^
+        bindingCount = 2,  // ^MUST MATCH ARRAY^
+        //---------------------------------------
+        // NOTE: Must also match VkDescriptorPoolCreateInfo.pPoolSizes!
         //---------------------------------------
     };
     VK_CHECK(vkCreateDescriptorSetLayout(device, *descriptor_set_layout_create_info, null, *descriptor_set_layout));
@@ -1026,14 +1059,19 @@ create_graphics_pipeline :: () -> bool {
                         binding = 0,
                         format = .R32G32B32_SFLOAT,
                         offset = #run offset_of(Vertex, "position"),
-                    }, {
+                    },{
                         location = 1,
                         binding = 0,
                         format = .R32G32B32A32_SFLOAT,
                         offset = #run offset_of(Vertex, "color"),
+                    },{
+                        location = 2,
+                        binding = 0,
+                        format = .R32G32_SFLOAT,
+                        offset = #run offset_of(Vertex, "uv"),
                     }].data,
                     //----------------------------------------------------------
-                    vertexAttributeDescriptionCount = 2,  // ^MUST MATCH ARRAY^
+                    vertexAttributeDescriptionCount = 3,  // ^MUST MATCH ARRAY^
                     //----------------------------------------------------------
             }].data,
         pInputAssemblyState = VkPipelineInputAssemblyStateCreateInfo.[
@@ -1152,6 +1190,33 @@ destroy_framebuffers :: () {
         vkDestroyFramebuffer(device, it, null);
     }
     array_reset(*framebuffers);
+}
+
+create_texture_sampler :: () -> bool {
+    sampler_create_info := VkSamplerCreateInfo.{
+        magFilter               = .LINEAR,
+        minFilter               = .LINEAR,
+        mipmapMode              = .LINEAR,
+        addressModeU            = .REPEAT,  // REPEAT, MIRRORED_REPEAT, CLAMP_TO_EDGE, CLAMP_TO_BORDER, MIRROR_CLAMP_TO_EDGE
+        addressModeV            = .REPEAT,
+        addressModeW            = .REPEAT,
+        mipLodBias              = 0.0,
+        anisotropyEnable        = ifx physical_device_properties.limits.maxSamplerAnisotropy then VK_TRUE else VK_FALSE,
+        maxAnisotropy           = physical_device_properties.limits.maxSamplerAnisotropy,
+        compareEnable           = VK_FALSE,
+        compareOp               = .ALWAYS,
+        minLod                  = 0.0,
+        maxLod                  = 0.0,
+        borderColor             = .INT_OPAQUE_BLACK,
+        unnormalizedCoordinates = VK_FALSE,  // if true, UV coords are in width/height space instead of 0-1 (weird..)
+    };
+    VK_CHECK(vkCreateSampler(device, *sampler_create_info, null, *sampler));
+
+    return true;
+}
+
+destroy_texture_sampler :: () {
+    vkDestroySampler(device, sampler, null);
 }
 
 create_command_pools_and_barriers :: () -> bool {
@@ -1516,6 +1581,7 @@ create_image :: (debug_name: string, width: int, height: int, format: VkFormat, 
 }
 
 destroy_image :: (image: *Image) {
+    vkDestroyImageView(device, image.view, null);
     vkDestroyImage(device, image.image, null);
     vkFreeMemory(device, image.memory, null);
     image.* = .{};
@@ -1537,14 +1603,32 @@ create_texture_image :: (filepath: string) -> bool {
     memcpy(texture_image_staging.mapped, pixels, texture_image_staging.size);
     vkUnmapMemory(device, texture_image_staging.memory);
 
-    if !create_image(tprint("Texture Image (%)", filepath), w, h, .R8G8B8A8_SRGB, .OPTIMAL,
+    format := VkFormat.R8G8B8A8_UNORM;  // tutorial says to use _SRGB, but that makes textures look way too dark
+
+    if !create_image(tprint("Texture Image (%)", filepath), w, h, format, .OPTIMAL,
             .TRANSFER_DST_BIT | .SAMPLED_BIT, .DEVICE_LOCAL_BIT, *texture_image)
         return false;
 
-    if !transfer_queue_transition_image_layout(0, texture_image.image, .R8G8B8A8_SRGB, .UNDEFINED, .TRANSFER_DST_OPTIMAL)
+    image_view_create_info := VkImageViewCreateInfo.{
+        image            = texture_image.image,
+        viewType         = ._2D,
+        format           = format,
+        // components       = .{},  // default init to IDENTITY
+        subresourceRange = VkImageSubresourceRange.{
+            aspectMask     = .COLOR_BIT,
+            baseMipLevel   = 0,
+            levelCount     = 1,
+            baseArrayLayer = 0,
+            layerCount     = 1,
+        },
+    };
+    VK_CHECK(vkCreateImageView(device, *image_view_create_info, null, *texture_image.view));
+    set_object_name(texture_image.view, "Texture Image View");
+
+    if !transfer_queue_transition_image_layout(0, texture_image.image, format, .UNDEFINED, .TRANSFER_DST_OPTIMAL)
         return false;
     transfer_queue_copy_buffer_to_image(0, texture_image_staging.buffer, texture_image.image, w, h);
-    if !transfer_queue_transition_image_layout(0, texture_image.image, .R8G8B8A8_SRGB, .TRANSFER_DST_OPTIMAL, .SHADER_READ_ONLY_OPTIMAL)
+    if !transfer_queue_transition_image_layout(0, texture_image.image, format, .TRANSFER_DST_OPTIMAL, .SHADER_READ_ONLY_OPTIMAL)
         return false;
 
     return true;
@@ -1597,9 +1681,12 @@ create_descriptor_pool_and_sets :: () -> bool {
         pPoolSizes = VkDescriptorPoolSize.[{
             type            = .UNIFORM_BUFFER,
             descriptorCount = FRAMES_IN_FLIGHT,
+        },{
+            type            = .COMBINED_IMAGE_SAMPLER,
+            descriptorCount = FRAMES_IN_FLIGHT,
         }].data,
         //----------------------------------------
-        poolSizeCount = 1,  // ^MUST MATCH ARRAY^
+        poolSizeCount = 2,  // ^MUST MATCH ARRAY^
         //----------------------------------------
     };
     VK_CHECK(vkCreateDescriptorPool(device, *descriptor_pool_create_info, null, *descriptor_pool));
@@ -1622,24 +1709,42 @@ create_descriptor_pool_and_sets :: () -> bool {
     }
 
     for descriptor_sets {
-        write_descriptor_set := VkWriteDescriptorSet.{
-            dstSet           = it,
-            dstBinding       = 0,
-            dstArrayElement  = 0,
-            descriptorType   = .UNIFORM_BUFFER,
-            pBufferInfo      = VkDescriptorBufferInfo.[
-                {
-                    buffer = uniform_buffers[it_index].buffer,
-                    offset = 0,
-                    range  = size_of(Per_Frame_Data),
-                }].data,
-            //-------------------------------------------
-            descriptorCount  = 1,  // ^MUST MATCH ARRAY^
-            //-------------------------------------------
-            // pImageInfo       = null,
-            // pTexelBufferView = null,
-        };
-        vkUpdateDescriptorSets(device, 1, *write_descriptor_set, 0, null);
+        write_descriptor_sets := VkWriteDescriptorSet.[
+            {
+                dstSet           = it,
+                dstBinding       = 0,
+                dstArrayElement  = 0,
+                descriptorType   = .UNIFORM_BUFFER,
+                //---------------------------------------------
+                descriptorCount  = 1,  // v MUST MATCH ARRAY v
+                //---------------------------------------------
+                pBufferInfo      = VkDescriptorBufferInfo.[
+                    {
+                        buffer = uniform_buffers[it_index].buffer,
+                        offset = 0,
+                        range  = size_of(Per_Frame_Data),
+                    }].data,
+                // pImageInfo       = null,
+                // pTexelBufferView = null,
+            },{
+                dstSet           = it,
+                dstBinding       = 1,
+                dstArrayElement  = 0,
+                descriptorType   = .COMBINED_IMAGE_SAMPLER,
+                //---------------------------------------------
+                descriptorCount  = 1,  // v MUST MATCH ARRAY v
+                //---------------------------------------------
+                pImageInfo       = VkDescriptorImageInfo.[
+                    {
+                        sampler = sampler,
+                        imageView = texture_image.view,
+                        imageLayout = .SHADER_READ_ONLY_OPTIMAL,
+                    }].data,
+                // pBufferInfo      = null,
+                // pTexelBufferView = null,
+            }
+        ];
+        vkUpdateDescriptorSets(device, write_descriptor_sets.count, write_descriptor_sets.data, 0, null);
     }
 
     return true;
