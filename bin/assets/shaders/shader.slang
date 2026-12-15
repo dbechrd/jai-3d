@@ -2,24 +2,9 @@ struct PerFrameData {
     float2 window_size;
     float time;  // seconds
     float pad;
-    float4x4 model = float4x4(
-        1, 0, 0, 0,
-        0, 1, 0, 0,
-        0, 0, 1, 0,
-        0, 0, 0, 1,
-    );
-    float4x4 view = float4x4(
-        1, 0, 0, 0,
-        0, 1, 0, 0,
-        0, 0, 1, 0,
-        0, 0, 0, 1,
-    );
-    float4x4 proj = float4x4(
-        1, 0, 0, 0,
-        0, 1, 0, 0,
-        0, 0, 1, 0,
-        0, 0, 0, 1,
-    );
+    float4x4 model;
+    float4x4 view;
+    float4x4 proj;
 };
 ConstantBuffer<PerFrameData> perFrameData;
 

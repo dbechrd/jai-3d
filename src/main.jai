@@ -25,13 +25,20 @@
 // https://iorange.github.io/
 
 #import "Basic";
-#import "Vulkan";
 #import "Math";
+#import "String";
+#import "System";
 #import "File";
-#import "stb_image";
+
+#import "Print_Vars";
+#import "Lumberjack";
 
 #import "Window_Creation";
 #import "Input";
+#import "Vulkan";
+#import "stb_image";
+#import "Srgb";
+
 #if OS ==.WINDOWS {
     #import "Windows";
     #run {
@@ -40,7 +47,19 @@
     }
 }
 
-#import "Print_Vars";
+// Enabling this makes gradients look weird.. hmm.
+SRGB :: false;
+
+srgb :: (color: Vector4) -> Vector4 {
+    #if SRGB {
+        return srgb_to_linear(color);
+    } else {
+        return color;
+    }
+}
+
+PURPLE :: Vector4.{ 0.5, 0.2, 0.8, 1.0 };
+PURPLE_LINEAR :: #run srgb(PURPLE);
 
 DEBUG                 :: true;
 FRAMES_IN_FLIGHT      :: 2;
@@ -93,7 +112,9 @@ Image :: struct {
     image: VkImage;
     memory: VkDeviceMemory;
     view: VkImageView;
+    format: VkFormat;
 }
+depth_image: Image;
 texture_image_staging: Mappable_Device_Buffer;  // this might need to be [..] in the future if we want to fill multiple images at once
 texture_image: Image;
 vertex_buffer: Device_Buffer;
@@ -156,7 +177,7 @@ uniform_buffers: [FRAMES_IN_FLIGHT] Mappable_Device_Buffer;
 
 Camera :: struct {
     position := Vector3.{ 0.0, 1.0, 3.0 };
-    forward  := Vector3.{ 0.0,-0.2,-1.0 };
+    forward  := Vector3.{ 0.0,-0.2, -1.0 };
     up       := Vector3.{ 0.0, 1.0, 0.0 };
     speed    : float = 10.0;
 }
@@ -172,10 +193,6 @@ delta_time: float64;
 now: float64;
 fps: float;
 smooth_fps: float;
-
-#import "String";
-#import "System";
-#import "Lumberjack";
 
 main :: () {
     seconds_since_init();  // force timer init
@@ -210,6 +227,9 @@ main :: () {
 
     if !create_swapchain_and_image_views() return;
     defer destroy_swapchain_and_image_views();
+
+    if !create_depth_image() return;
+    defer destroy_depth_image();
 
     if !create_render_pass() return;
     defer destroy_render_pass();
@@ -389,41 +409,75 @@ push_quad :: (usage: Buffer_Region_Usage,
     index_region.dirty = true;
 }
 
-push_quad :: (usage: Buffer_Region_Usage, center: Vector3, extents: Vector2, color: Vector4) {
+push_quad :: (usage: Buffer_Region_Usage, top_left: Vector3, extents: Vector2, color: Vector4) {
     push_quad(usage,
-        center + {         0, extents.y, 0 },
-        center + { extents.x, extents.y, 0 },
-        center + { extents.x,         0, 0 },
-        center,
+        top_left + {         0, extents.y, 0 },
+        top_left + { extents.x, extents.y, 0 },
+        top_left + { extents.x,         0, 0 },
+        top_left,
         color, color, color, color);
 }
 
 push_static_mesh_data :: () {
+    // X-axis
+    push_quad(.STATIC, {  0.0,  0.01,  0.01 },
+                       {  1.0,  0.01,  0.01 },
+                       {  1.0, -0.01,  0.01 },
+                       {  0.0, -0.01,  0.01 },
+                       #run srgb({0.2, 0.2, 0.0, 1.0}),
+                       #run srgb({1.0, 0.2, 0.0, 1.0}),
+                       #run srgb({1.0, 0.2, 0.0, 1.0}),
+                       #run srgb({0.2, 0.2, 0.0, 1.0}),
+    );
+    // Y-axis
+    push_quad(.STATIC, { -0.01,  0.0,  0.01 },
+                       { -0.01,  1.0,  0.01 },
+                       {  0.01,  1.0,  0.01 },
+                       {  0.01,  0.0,  0.01 },
+                       #run srgb({0.0, 0.2, 0.2, 1.0}),
+                       #run srgb({0.0, 1.0, 0.2, 1.0}),
+                       #run srgb({0.0, 1.0, 0.2, 1.0}),
+                       #run srgb({0.0, 0.2, 0.2, 1.0}),
+    );
+    // Z-axis
+    push_quad(.STATIC, {  0.01,  0.01,  0.0 },
+                       {  0.01,  0.01,  1.0 },
+                       { -0.01,  0.01,  1.0 },
+                       { -0.01,  0.01,  0.0 },
+                       #run srgb({0.2, 0.0, 0.2, 1.0}),
+                       #run srgb({0.2, 0.0, 1.0, 1.0}),
+                       #run srgb({0.2, 0.0, 1.0, 1.0}),
+                       #run srgb({0.2, 0.0, 0.2, 1.0}),
+    );
+
     // floor
     push_quad(.STATIC, {-1.0, 0.0, -1.0},
                        { 1.0, 0.0, -1.0},
                        { 1.0, 0.0,  1.0},
                        {-1.0, 0.0,  1.0},
-                       {0.2, 0.2, 0.3, 1.0},
-                       {0.2, 0.2, 0.3, 1.0},
-                       {0.2, 0.2, 0.3, 1.0},
-                       {0.2, 0.2, 0.3, 1.0},);
+                       #run srgb({1.0, 0.0, 0.0, 1.0}), //{0.1, 0.1, 0.2, 1.0}),
+                       #run srgb({0.0, 1.0, 0.0, 1.0}), //{0.1, 0.1, 0.2, 1.0}),
+                       #run srgb({0.0, 0.0, 1.0, 1.0}), //{0.1, 0.1, 0.2, 1.0}),
+                       #run srgb({1.0, 1.0, 1.0, 1.0}), //{0.1, 0.1, 0.2, 1.0}),
+    );
 
     // big square
-    push_quad(.STATIC, {-0.5, 1.0, 0.5},
-                       { 0.5, 1.0, 0.5},
-                       { 0.5, 0.0, 0.5},
-                       {-0.5, 0.0, 0.5},);
+    push_quad(.STATIC, {-0.5, 1.0, -0.5},
+                       { 0.5, 1.0, -0.5},
+                       { 0.5, 0.0, -0.5},
+                       {-0.5, 0.0, -0.5},
+    );
 
     // closer small square
-    push_quad(.STATIC, {-0.2, 0.5, 0.7},
-                       { 0.2, 0.5, 0.7},
-                       { 0.2, 0.0, 0.7},
-                       {-0.2, 0.0, 0.7},
-                       {0.8, 0.8, 0.8, 0.3},
-                       {0.8, 0.8, 0.8, 0.3},
-                       {0.8, 0.8, 0.8, 0.3},
-                       {0.8, 0.8, 0.8, 0.3},);
+    push_quad(.STATIC, {-0.2, 0.5, -0.25},
+                       { 0.2, 0.5, -0.25},
+                       { 0.2, 0.0, -0.25},
+                       {-0.2, 0.0, -0.25},
+                       #run srgb({0.9, 0.9, 0.9, 0.3}),
+                       #run srgb({0.9, 0.9, 0.9, 0.3}),
+                       #run srgb({0.9, 0.9, 0.9, 0.3}),
+                       #run srgb({0.9, 0.9, 0.9, 0.3}),
+    );
 }
 
 push_dynamic_mesh_data :: () {
@@ -452,8 +506,8 @@ push_dynamic_mesh_data :: () {
     spacing := size.y * 0.5;
     for smooth_fps_digits {
         for value_index: 0..it-1 {
-            BLUE :: Vector4.{.4, .7, 1, 1};
-            WHITE :: Vector4.{1, 1, 1, 1};
+            BLUE  :: #run srgb(Vector4.{.4, .7, 1, 1});
+            WHITE :: #run srgb(Vector4.{1, 1, 1, 1});
             color := ifx it >= 5 && value_index < 5 then BLUE else WHITE;
             push_quad(.DYNAMIC, {cursor.x, cursor.y, 0}, size, color);
             cursor.y += size.y + spacing;
@@ -800,14 +854,18 @@ create_swapchain_and_image_views :: () -> bool {
     }
 
     // Highly prefer SRGB
-    for surface_formats {
-        if it.format == .B8G8R8A8_SRGB && it.colorSpace == .COLOR_SPACE_SRGB_NONLINEAR_KHR {
-            // surface_format.format = it.format;
+    #if SRGB {
+        for surface_formats {
+            if it.format == .B8G8R8A8_SRGB && it.colorSpace == .COLOR_SPACE_SRGB_NONLINEAR_KHR {
+                surface_format.format = it.format;
+            }
         }
-    }
-    if surface_format.format == .UNDEFINED {
-        log_warning("Unable to find B8G8R8A8_SRGB format. Falling back on B8G8R8A8_UNORM. Formats: %", surface_formats);
-        surface_format.format = .B8G8R8A8_UNORM; //surface_formats[0].format;
+        if surface_format.format == .UNDEFINED {
+            log_warning("Unable to find B8G8R8A8_SRGB format. Falling back on B8G8R8A8_UNORM. Formats: %", surface_formats);
+            surface_format.format = surface_formats[0].format;
+        }
+    } else {
+        surface_format.format = .B8G8R8A8_UNORM;
     }
     log("Surface format is %", surface_format.format);
 
@@ -871,16 +929,8 @@ create_swapchain_and_image_views :: () -> bool {
     image_view_create_info := VkImageViewCreateInfo.{
         viewType = ._2D,
         format = swapchain_create_info.imageFormat,
-        // components = .{},  // default init to IDENTITY
-        subresourceRange = {
-            aspectMask     = .COLOR_BIT,
-            baseMipLevel   = 0,
-            levelCount     = 1,
-            baseArrayLayer = 0,
-            layerCount     = 1,
-        },
+        subresourceRange = .{ .COLOR_BIT, 0, 1, 0, 1 },
     };
-
     swapchain_image_views = NewArray(swapchain_images.count, VkImageView, initialize=false);
     for swapchain_images {
         image_view_create_info.image = it;
@@ -904,53 +954,74 @@ destroy_swapchain_and_image_views :: () {
 }
 
 create_render_pass :: () -> success: bool {
-    color_attachment := VkAttachmentDescription.{
-        // flags          = VkAttachmentDescriptionFlags,
-        format         = surface_format.format,
-        samples        = ._1_BIT,
-        loadOp         = .CLEAR,
-        storeOp        = .STORE,
-        stencilLoadOp  = .DONT_CARE,
-        stencilStoreOp = .DONT_CARE,
-        initialLayout  = .UNDEFINED,
-        finalLayout    = .PRESENT_SRC_KHR,
-    };
-
-    color_attachment_reference := VkAttachmentReference.{
-        attachment = 0,
-        layout     = .COLOR_ATTACHMENT_OPTIMAL,
-    };
-
-    subpass := VkSubpassDescription.{
-        // flags                   = VkSubpassDescriptionFlags,
-        pipelineBindPoint       = .GRAPHICS,
-        // inputAttachmentCount    = 0,
-        // pInputAttachments       = *input_attachment_reference,
-        colorAttachmentCount    = 1,
-        pColorAttachments       = *color_attachment_reference,
-        // pResolveAttachments     =*VkAttachmentReference,  // for multi-sampling?
-        // pDepthStencilAttachment =*VkAttachmentReference,
-        // preserveAttachmentCount = u32,
-        // pPreserveAttachments    =*u32,
-    };
-
-    subpass_dependency := VkSubpassDependency.{
-        srcSubpass      = VK_SUBPASS_EXTERNAL,  // the implicit subpass before the render pass
-        dstSubpass      = 0,
-        srcStageMask    = .COLOR_ATTACHMENT_OUTPUT_BIT,
-        dstStageMask    = .COLOR_ATTACHMENT_OUTPUT_BIT,
-        srcAccessMask   = 0,
-        dstAccessMask   = .COLOR_ATTACHMENT_WRITE_BIT,
-        // dependencyFlags = VkDependencyFlags,
-    };
-
     render_pass_create_info := VkRenderPassCreateInfo.{
-        attachmentCount = 1,
-        pAttachments    = *color_attachment,
-        subpassCount    = 1,
-        pSubpasses      = *subpass,
-        dependencyCount = 1,
-        pDependencies   = *subpass_dependency,
+        //--------------------------------------------
+        attachmentCount = 2,  // v MUST MATCH ARRAY v
+        //--------------------------------------------
+        pAttachments    = VkAttachmentDescription.[
+            // color attachment
+            {
+                // flags          = VkAttachmentDescriptionFlags,
+                format         = surface_format.format,
+                samples        = ._1_BIT,
+                loadOp         = .CLEAR,
+                storeOp        = .STORE,
+                stencilLoadOp  = .DONT_CARE,
+                stencilStoreOp = .DONT_CARE,
+                initialLayout  = .UNDEFINED,
+                finalLayout    = .PRESENT_SRC_KHR,
+            },
+            // depth attachment
+            {
+                // flags          = VkAttachmentDescriptionFlags,
+                format         = depth_image.format,
+                samples        = ._1_BIT,
+                loadOp         = .CLEAR,
+                storeOp        = .DONT_CARE,  // change to be STORE if we want to use depth buffer later
+                stencilLoadOp  = .DONT_CARE,
+                stencilStoreOp = .DONT_CARE,
+                initialLayout  = .UNDEFINED,
+                finalLayout    = .DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            }].data,
+        //-----------------------------------------
+        subpassCount = 1,  // v MUST MATCH ARRAY v
+        //-----------------------------------------
+        pSubpasses      = VkSubpassDescription.[
+            {
+                // flags                   = VkSubpassDescriptionFlags,
+                pipelineBindPoint       = .GRAPHICS,
+                // inputAttachmentCount    = 0,
+                // pInputAttachments       = *input_attachment_reference,
+                //----------------------------------------------------
+                colorAttachmentCount    = 1,  // v MUST MATCH ARRAY v
+                //----------------------------------------------------
+                pColorAttachments       = VkAttachmentReference.[
+                    {
+                        attachment = 0,
+                        layout     = .COLOR_ATTACHMENT_OPTIMAL,
+                    }].data,
+                // pResolveAttachments     =*VkAttachmentReference,  // for multi-sampling?
+                pDepthStencilAttachment = VkAttachmentReference.[
+                    {
+                        attachment = 1,
+                        layout = .DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                    }].data,
+                // preserveAttachmentCount = u32,
+                // pPreserveAttachments    = *u32,
+            }].data,
+        //--------------------------------------------
+        dependencyCount = 1,  // v MUST MATCH ARRAY v
+        //--------------------------------------------
+        pDependencies   = VkSubpassDependency.[
+            {
+                srcSubpass      = VK_SUBPASS_EXTERNAL,  // the implicit subpass before the render pass
+                dstSubpass      = 0,
+                srcStageMask    = .COLOR_ATTACHMENT_OUTPUT_BIT | .LATE_FRAGMENT_TESTS_BIT,
+                dstStageMask    = .COLOR_ATTACHMENT_OUTPUT_BIT | .EARLY_FRAGMENT_TESTS_BIT,
+                srcAccessMask   = .DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                dstAccessMask   = .COLOR_ATTACHMENT_WRITE_BIT | .DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                // dependencyFlags = VkDependencyFlags,
+            }].data,
     };
     VK_CHECK(vkCreateRenderPass(device, *render_pass_create_info, null, *render_pass));
     set_object_name(render_pass, "Render Pass");
@@ -988,6 +1059,11 @@ create_graphics_pipeline :: () -> bool {
     defer vkDestroyShaderModule(device, shader_module, null);
 
     descriptor_set_layout_create_info := VkDescriptorSetLayoutCreateInfo.{
+        //-----------------------------------------
+        // NOTE: Must also match VkDescriptorPoolCreateInfo.pPoolSizes!
+        //-----------------------------------------
+        bindingCount = 2,  // v MUST MATCH ARRAY v
+        //---------------------------------------
         pBindings = VkDescriptorSetLayoutBinding.[
             {
                 binding            = 0,
@@ -1002,11 +1078,6 @@ create_graphics_pipeline :: () -> bool {
                 stageFlags         = .FRAGMENT_BIT,
                 //pImmutableSamplers = *VkSampler,
             }].data,
-        //---------------------------------------
-        bindingCount = 2,  // ^MUST MATCH ARRAY^
-        //---------------------------------------
-        // NOTE: Must also match VkDescriptorPoolCreateInfo.pPoolSizes!
-        //---------------------------------------
     };
     VK_CHECK(vkCreateDescriptorSetLayout(device, *descriptor_set_layout_create_info, null, *descriptor_set_layout));
     set_object_name(descriptor_set_layout, "Descriptor Set Layout");
@@ -1028,6 +1099,9 @@ create_graphics_pipeline :: () -> bool {
     set_object_name(pipeline_layout, "Pipeline Layout");
 
     graphics_pipeline_create_info := VkGraphicsPipelineCreateInfo.{
+        //---------------------------------------
+        stageCount = 2,  // v MUST MATCH ARRAY v
+        //---------------------------------------
         pStages = VkPipelineShaderStageCreateInfo.[
             {
                 stage  = .VERTEX_BIT,
@@ -1039,20 +1113,20 @@ create_graphics_pipeline :: () -> bool {
                 module = shader_module,
                 pName  = "fragMain",
             }].data,
-            //-------------------------------------
-            stageCount = 2,  // ^MUST MATCH ARRAY^
-            //-------------------------------------
         pVertexInputState = VkPipelineVertexInputStateCreateInfo.[
             {
+                //----------------------------------------------------------
+                vertexBindingDescriptionCount = 1,  // v MUST MATCH ARRAY v
+                //----------------------------------------------------------
                 pVertexBindingDescriptions = VkVertexInputBindingDescription.[
                     {
                         binding = 0,
                         stride = size_of(Vertex),
                         inputRate = .VERTEX,  // or INSTANCE, if buffer contains 1 element per instance (e.g. xform matrices)
                     }].data,
-                    //--------------------------------------------------------
-                    vertexBindingDescriptionCount = 1,  // ^MUST MATCH ARRAY^
-                    //--------------------------------------------------------
+                //------------------------------------------------------------
+                vertexAttributeDescriptionCount = 3,  // v MUST MATCH ARRAY v
+                //------------------------------------------------------------
                 pVertexAttributeDescriptions = VkVertexInputAttributeDescription.[
                     {
                         location = 0,
@@ -1070,9 +1144,6 @@ create_graphics_pipeline :: () -> bool {
                         format = .R32G32_SFLOAT,
                         offset = #run offset_of(Vertex, "uv"),
                     }].data,
-                    //----------------------------------------------------------
-                    vertexAttributeDescriptionCount = 3,  // ^MUST MATCH ARRAY^
-                    //----------------------------------------------------------
             }].data,
         pInputAssemblyState = VkPipelineInputAssemblyStateCreateInfo.[
             {
@@ -1103,14 +1174,28 @@ create_graphics_pipeline :: () -> bool {
         pDepthStencilState = VkPipelineDepthStencilStateCreateInfo.[
             // todo: configure depth-testing and depth buffers
             {
-                //depthTestEnable       = VkBool32,
+                depthTestEnable       = VK_TRUE,
+                depthWriteEnable      = VK_TRUE,
+                depthCompareOp        = .LESS,
+                depthBoundsTestEnable = VK_FALSE,
+                stencilTestEnable     = VK_FALSE,
+                //front                 = VkStencilOpState.{},
+                //back                  = VkStencilOpState.{},
+                minDepthBounds        = 0.0,  // for depthBoundsTestEnable
+                maxDepthBounds        = 1.0,  // for depthBoundsTestEnable
             }].data,
         pColorBlendState = VkPipelineColorBlendStateCreateInfo.[
             {
+                //--------------------------------------------
+                // pseudocode for blend logic:
+                //
+                // finalColor.rgb = (srcColorBlendFactor * newColor.rgb) <colorBlendOp> (dstColorBlendFactor * oldColor.rgb);
+                // finalColor.a   = (srcAlphaBlendFactor * newColor.a  ) <alphaBlendOp> (dstAlphaBlendFactor * oldColor.a  );
+                // finalColor     = finalColor & colorWriteMask;
+                //--------------------------------------------
+                attachmentCount = 1,  // v MUST MATCH ARRAY v
+                //--------------------------------------------
                 pAttachments = VkPipelineColorBlendAttachmentState.[
-                    // finalColor.rgb = (srcColorBlendFactor * newColor.rgb) <colorBlendOp> (dstColorBlendFactor * oldColor.rgb);
-                    // finalColor.a   = (srcAlphaBlendFactor * newColor.a  ) <alphaBlendOp> (dstAlphaBlendFactor * oldColor.a  );
-                    // finalColor     = finalColor & colorWriteMask;
                     {
                         blendEnable         = VK_TRUE,
                         srcColorBlendFactor = .SRC_ALPHA,
@@ -1121,21 +1206,18 @@ create_graphics_pipeline :: () -> bool {
                         alphaBlendOp        = .ADD,
                         colorWriteMask      = .R_BIT | .G_BIT | .B_BIT | .A_BIT,
                     }].data,
-                    //------------------------------------------
-                    attachmentCount = 1,  // ^MUST MATCH ARRAY^
-                    //------------------------------------------
                 //blendConstants = [4] float,  // the CONSTANT blend color (when BlendFactor has CONSTANT in it), akin to glBlendColor(). not used.
             }].data,
         pDynamicState = VkPipelineDynamicStateCreateInfo.[
             {
+                //----------------------------------------------
+                dynamicStateCount = 2,  // v MUST MATCH ARRAY v
+                //----------------------------------------------
                 pDynamicStates = VkDynamicState.[
                     .VIEWPORT,
                     .SCISSOR,
                     //.BLEND_CONSTANTS,
                 ].data,
-                //--------------------------------------------
-                dynamicStateCount = 2,  // ^MUST MATCH ARRAY^
-                //--------------------------------------------
             }].data,
         layout = pipeline_layout,
         renderPass = render_pass,
@@ -1166,7 +1248,7 @@ destroy_graphics_pipeline :: () {
 create_framebuffers :: () -> bool {
     framebuffer_create_info := VkFramebufferCreateInfo.{
         renderPass      =  render_pass,
-        attachmentCount =  1,
+     // attachmentCount =  1,            // set in loop below
      // pAttachments    = *VkImageView,  // set in loop below
         width           =  swapchain_extent.width,
         height          =  swapchain_extent.height,
@@ -1175,7 +1257,8 @@ create_framebuffers :: () -> bool {
 
     framebuffers = NewArray(swapchain_image_views.count, VkFramebuffer, initialize=false);
     for * framebuffers {
-        attachments := VkImageView.[ swapchain_image_views[it_index] ];
+        attachments := VkImageView.[ swapchain_image_views[it_index], depth_image.view ];
+        framebuffer_create_info.attachmentCount = attachments.count;
         framebuffer_create_info.pAttachments = attachments.data;
         VK_CHECK(vkCreateFramebuffer(device, *framebuffer_create_info, null, it));
         set_object_name(it.*, tprint("Framebuffer #%", it_index));
@@ -1577,6 +1660,8 @@ create_image :: (debug_name: string, width: int, height: int, format: VkFormat, 
     };
     VK_CHECK(vkAllocateMemory(device, *memory_allocate_info, null, *image.memory));
     VK_CHECK(vkBindImageMemory(device, image.image, image.memory, 0));
+
+    image.format = format;
     return true;
 }
 
@@ -1603,7 +1688,11 @@ create_texture_image :: (filepath: string) -> bool {
     memcpy(texture_image_staging.mapped, pixels, texture_image_staging.size);
     vkUnmapMemory(device, texture_image_staging.memory);
 
-    format := VkFormat.R8G8B8A8_UNORM;  // tutorial says to use _SRGB, but that makes textures look way too dark
+    #if SRGB {
+        format := VkFormat.R8G8B8A8_SRGB;
+    } else {
+        format := VkFormat.R8G8B8A8_UNORM;
+    }
 
     if !create_image(tprint("Texture Image (%)", filepath), w, h, format, .OPTIMAL,
             .TRANSFER_DST_BIT | .SAMPLED_BIT, .DEVICE_LOCAL_BIT, *texture_image)
@@ -1613,14 +1702,7 @@ create_texture_image :: (filepath: string) -> bool {
         image            = texture_image.image,
         viewType         = ._2D,
         format           = format,
-        // components       = .{},  // default init to IDENTITY
-        subresourceRange = VkImageSubresourceRange.{
-            aspectMask     = .COLOR_BIT,
-            baseMipLevel   = 0,
-            levelCount     = 1,
-            baseArrayLayer = 0,
-            layerCount     = 1,
-        },
+        subresourceRange = .{ .COLOR_BIT, 0, 1, 0, 1 },
     };
     VK_CHECK(vkCreateImageView(device, *image_view_create_info, null, *texture_image.view));
     set_object_name(texture_image.view, "Texture Image View");
@@ -1636,6 +1718,60 @@ create_texture_image :: (filepath: string) -> bool {
 
 destroy_texture_image :: () {
     destroy_image(*texture_image);
+}
+
+find_supported_format :: (candidates: [] VkFormat, tiling: VkImageTiling, features: VkFormatFeatureFlags) -> success: bool, VkFormat {
+    for candidates {
+        props: VkFormatProperties;
+        vkGetPhysicalDeviceFormatProperties(physical_device, it, *props);
+
+        if tiling == .LINEAR && (props.linearTilingFeatures & features) == features {
+            return true, it;
+        } else if tiling == .OPTIMAL && (props.optimalTilingFeatures & features) == features {
+            return true, it;
+        }
+    }
+    return false, .UNDEFINED;
+}
+
+find_depth_format :: () -> success: bool, VkFormat {
+    success, format := find_supported_format([.D32_SFLOAT, .D32_SFLOAT_S8_UINT, .D24_UNORM_S8_UINT],
+        .OPTIMAL, .DEPTH_STENCIL_ATTACHMENT_BIT);
+    if !success {
+        log_error("Failed to find supported depth format.");
+    }
+    return success, format;
+}
+
+has_stencil_component :: (format: VkFormat) -> bool {
+    return format == .D32_SFLOAT_S8_UINT || format == .D24_UNORM_S8_UINT;
+}
+
+create_depth_image :: () -> bool {
+    success, depth_format := find_depth_format();
+    if !success return false;
+
+    create_image("Depth Buffer Image", swapchain_extent.width, swapchain_extent.height, depth_format,
+        .OPTIMAL, .DEPTH_STENCIL_ATTACHMENT_BIT, .DEVICE_LOCAL_BIT, *depth_image);
+
+    image_view_create_info := VkImageViewCreateInfo.{
+        image            = depth_image.image,
+        viewType         = ._2D,
+        format           = depth_format,
+        subresourceRange = .{ .DEPTH_BIT, 0, 1, 0, 1 },
+    };
+    VK_CHECK(vkCreateImageView(device, *image_view_create_info, null, *depth_image.view));
+    set_object_name(depth_image.view, "Depth Buffer Image View");
+
+    // Render pass will do this for us, BUT maybe not if we switch to dynamic rendering??
+    // https://vulkan-tutorial.com/Depth_buffering#page_Explicitly-transitioning-the-depth-image
+    //transitionImageLayout(depthImage, depthFormat, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+
+    return true;
+}
+
+destroy_depth_image :: () {
+    destroy_image(*depth_image);
 }
 
 create_vertex_buffer :: () -> bool {
@@ -1764,9 +1900,11 @@ recreate_swapchain :: () -> bool {
     vkDeviceWaitIdle(device);
 
     destroy_framebuffers();
+    destroy_depth_image();
     destroy_swapchain_and_image_views();
 
     if !create_swapchain_and_image_views() return false;
+    if !create_depth_image() return false;
     if !create_framebuffers() return false;
 
     return true;
@@ -1829,8 +1967,11 @@ update_per_frame_data :: (flight_frame_index: int) {
 
     x, y := get_mouse_pointer_position(window, false);
     per_frame_data.view = make_look_at_matrix(camera.position, camera.position + camera.forward, camera.up, false);
-    per_frame_data.proj = make_projection_matrix(to_radians(45), swapchain_extent.width / swapchain_extent.height.(float), 0.1, 1000);
-    // per_frame_data.proj.coef[1][1] *= -1;  // swap the y.. cus idk why. ugh.
+    per_frame_data.proj = make_projection_matrix(to_radians(45), swapchain_extent.width / swapchain_extent.height.(float), 0.1, 1000, depth_range_01=true);
+    // per_frame_data.proj._22 *= -1;  // swap the y.. cus idk why. ugh.
+    //per_frame_data.proj._33 *= -1;  // swap the z.. to be +Z forward
+    //per_frame_data.proj._34 *= -1;  // swap the z.. to be +Z forward
+    //per_frame_data.proj._43 *= -1;  // swap the z.. to be +Z forward
 
     #if 0 {
         if !printed {
@@ -1923,8 +2064,7 @@ draw_frame :: (device: VkDevice) -> bool {
     // vkCmdPipelineBarrier(command_buffer, .TRANSFER_BIT, .TRANSFER_BIT, 0, 0, null, 0, null,
     //     1, *image_memory_barrier);
 
-    PURPLE :: Vector4.{ 0.5, 0.2, 0.8, 1.0 };
-    clear_color := VkClearColorValue.{ _float32=PURPLE.component };
+    clear_color := VkClearColorValue.{ _float32=PURPLE_LINEAR.component };
 
     // vkCmdClearColorImage(command_buffer, swapchain_images[swapchain_image_index],
     //     .TRANSFER_DST_OPTIMAL, *clear_color, 1, *subresource_range);
@@ -1937,14 +2077,18 @@ draw_frame :: (device: VkDevice) -> bool {
     // vkCmdPipelineBarrier(command_buffer, .TRANSFER_BIT, .BOTTOM_OF_PIPE_BIT,
     //     0, 0, null, 0, null, 1, *image_memory_barrier);
 
-    clear_value := VkClearValue.{ color=clear_color };
+    // note: must match order of RenderPass attachments (color, depth)
+    clear_values := VkClearValue.[
+        { color=clear_color },
+        { depthStencil = VkClearDepthStencilValue.{ depth=1.0, stencil=0 } },
+    ];
 
     render_pass_begin_info := VkRenderPassBeginInfo.{
         renderPass = render_pass,
         framebuffer = framebuffers[swapchain_image_index],
         renderArea.extent = swapchain_extent,
-        clearValueCount = 1,
-        pClearValues = *clear_value,
+        clearValueCount = clear_values.count,
+        pClearValues = clear_values.data,
     };
     vkCmdBeginRenderPass(command_buffer, *render_pass_begin_info, .INLINE);
     {
