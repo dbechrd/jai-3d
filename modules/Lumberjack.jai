@@ -21,10 +21,12 @@
 // SOFTWARE.
 
 #module_parameters ()(
-    LOG_THREAD_INDEX := false,           // print the thread index in every message
-    LOG_MESSAGE_SOURCES := true,         // print filenames or inferred sources in the log file for each line
-    INFER_SHORT_MODULE_NAMES := true,    // do some magic to figure out which module a log line came from (if LOG_THE_SOURCE=true)
-    SET_LUMBERJACK_PRINT_STYLES := true  // lumberjack stomps print styles in the global context. you can disable this, or you can override the styles again after calling lumberjack_init().
+    LOG_THREAD_INDEX := false,            // print the thread index in every message
+    LOG_MESSAGE_SOURCES := true,          // print filenames or inferred sources in the log file for each line
+    INFER_SHORT_MODULE_NAMES := true,     // do some magic to figure out which module a log line came from (if LOG_THE_SOURCE=true)
+    SET_LUMBERJACK_PRINT_STYLES := true,  // lumberjack stomps print styles in the global context. you can disable this, or you can override the styles again after calling lumberjack_init().
+    WIN32_MSGBOX_ON_ERROR := false,       // If Windows, show msgbox on ERROR logs.
+    WIN32_MSGBOX_MESSAGE_LIMIT := 3       // Maximum number of errors to pop-up in a dialog before redirecting the user to the log file.
 );
 
 Lumberjack_State :: struct {
@@ -159,6 +161,21 @@ lumberjack_logger :: (message: string, data: *void, info: Log_Info) {
 
     log_msg := lumberjack_build_log_message(message, data, info);
 
+    #if WIN32_MSGBOX_ON_ERROR && OS == .WINDOWS {
+        if info.common_flags & .ERROR && msgbox_shown_count < WIN32_MSGBOX_MESSAGE_LIMIT {
+            #import "Windows";
+            #import "File";
+            msgbox_shown_count += 1;
+            MessageBoxA(null, log_msg.data, tprint("Error %", msgbox_shown_count).data, MB_ICONSTOP);
+            if msgbox_shown_count == WIN32_MSGBOX_MESSAGE_LIMIT {
+                details := ifx is_valid(log_file)
+                    then tprint("See log file for more details:\n%", file_get_canonical_path(log_file))
+                    else "See stdout/stderr for more info.";
+                MessageBoxA(null, details.data, "Error Limit Exceeded", MB_ICONEXCLAMATION);
+            }
+        }
+    }
+
     if is_valid(log_file) {
         one_time_init(*mutex_initted, init_mutex());
         lock(*mutex);
@@ -180,6 +197,9 @@ log_warning :: (format_string: string, args: ..Any, loc := #caller_location, fla
 mutex_initted: s32 = 0;
 mutex: Mutex;  // mutex for log writes
 log_file: File;
+#if WIN32_MSGBOX_ON_ERROR && OS == .WINDOWS {
+    msgbox_shown_count := 0;  // to prevent infinite msg boxes
+}
 
 init_mutex :: () {
     init(*mutex, "lumberjack_mutex");

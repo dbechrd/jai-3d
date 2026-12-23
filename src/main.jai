@@ -1,28 +1,4 @@
-// This started life as an example written by the compiler team, that used GLFW.
-// It was then simplified by Hamad Almamari so that it didn't require GLFW.
-// Modifications licensed under the MIT License.
-
-// I did a little bit more cosmetic burnishing, but we haven't looked at this code
-// seriously, so, we make no representation that
-// this is good code or shows the idiomatic way to do things.
-
-// This example currently only compiles on Windows.
-
-// Good reference:
-// https://renderdoc.org/vulkan-in-30-minutes.html
-
-// Good examples:
-// https://sopyer.github.io/b/post/minimal-vulkan-sample/
-// https://sopyer.github.io/b/post/static-dynamic-geometry-vulkan/
-
-// GLVW Vulkan guide:
-// https://www.glfw.org/docs/latest/vulkan_guide.html
-
-// Not so great tutorial:
-// https://vulkan-tutorial.com/Drawing_a_triangle/Setup/Base_code
-
-// Using RTX from Vulkan:
-// https://iorange.github.io/
+// todo: https://learnopengl.com/Guest-Articles/2021/Tessellation/Height-map
 
 #import "Basic";
 #import "Math";
@@ -31,7 +7,7 @@
 #import "File";
 
 #import "Print_Vars";
-#import "Lumberjack";
+#import "Lumberjack"()(WIN32_MSGBOX_ON_ERROR=true);
 
 #import "Window_Creation";
 #import "Input";
@@ -153,7 +129,7 @@ Buffer_Region :: struct (Element_Type: Type) {
 }
 Indexed_Buffer :: struct {
     vertex_regions: [Buffer_Region_Usage.Count] Buffer_Region(Vertex);
-    index_regions:  [Buffer_Region_Usage.Count] Buffer_Region(u16);
+    index_regions:  [Buffer_Region_Usage.Count] Buffer_Region(u32);
 }
 // static vertices
 //   mesh 1
@@ -162,6 +138,13 @@ Indexed_Buffer :: struct {
 //   mesh 1
 //   mesh 2
 vertex_data: Indexed_Buffer;
+
+Heightmap :: struct {
+    width: int;
+    height: int;
+    vertices: [..] Vertex;
+}
+heightmap: Heightmap;
 
 Per_Frame_Data :: struct {
     values: struct {
@@ -176,10 +159,10 @@ Per_Frame_Data :: struct {
 uniform_buffers: [FRAMES_IN_FLIGHT] Mappable_Device_Buffer;
 
 Camera :: struct {
-    position := Vector3.{ 0.0, 1.0, 3.0 };
-    forward  := Vector3.{ 0.0,-0.2, -1.0 };
+    position := Vector3.{ 0.0, 2.0, 6.0 };
+    forward  := Vector3.{ 0.0,-0.2,-1.0 };
     up       := Vector3.{ 0.0, 1.0, 0.0 };
-    speed    : float = 10.0;
+    speed    : float = 50.0; //10.0;
 }
 camera: Camera;
 
@@ -250,6 +233,8 @@ main :: () {
     // load initial vertex data
     //------------------------------------------
     init(*vertex_data);
+
+    if !load_heightmap_from_image("assets/textures/height.png") return;
     push_static_mesh_data();
 
     if !transfer_queue_begin(0) return;
@@ -359,19 +344,25 @@ init :: (vertex_data: *Indexed_Buffer) {
     }
     dont_resize := Allocator.{ proc = dont_resize_proc };
 
-    MAX_ELEMENTS :: 1024;
+    HEIGHTMAP_VERTS :: (512-1)*(512-1)*2*3;  // heightmap is 512x512, 2 triangles per cell, 3 vertices each
+    MAX_ELEMENTS :: int.[
+        1024 + HEIGHTMAP_VERTS,  // Static
+        1024                     // Dynamic
+    ];
+
+    log("static max = %", MAX_ELEMENTS[0]);
 
     offset := 0;
     for * vertex_data.vertex_regions {
         it.offset = offset;
-        array_reserve(*it.storage, MAX_ELEMENTS);
+        array_reserve(*it.storage, MAX_ELEMENTS[it_index]);
         it.storage.allocator = dont_resize;
         offset += it.storage.allocated;
     }
     offset = 0;
     for * vertex_data.index_regions {
         it.offset = offset;
-        array_reserve(*it.storage, MAX_ELEMENTS);
+        array_reserve(*it.storage, MAX_ELEMENTS[it_index]);
         it.storage.allocator = dont_resize;
         offset += it.storage.allocated;
     }
@@ -389,6 +380,26 @@ reset_dynamic_regions :: (buffer: Indexed_Buffer) {
     }
 }
 
+push_triangle :: (usage: Buffer_Region_Usage,
+        p0: Vector3, p1: Vector3, p2: Vector3,
+        c0: Vector4 = {}, c1: Vector4 = {}, c2: Vector4 = {},
+        // uv0: Vector2 = { 0, 0 }, uv1: Vector2 = { 1, 0 }, uv2: Vector2 = { 1, 1 }
+) {
+    vertex_region := *vertex_data.vertex_regions[usage];
+    index_region  := *vertex_data.index_regions[usage];
+
+    base_vertex := vertex_region.storage.count;
+    array_add(*vertex_region.storage, {p0, c0, {}}, {p1, c1, {}}, {p2, c2, {}});
+    vertex_region.dirty = true;
+
+    indices := u32.[0, 1, 2];
+    for * indices {
+        it.* += xx base_vertex;
+    }
+    array_add(*index_region.storage, ..indices);
+    index_region.dirty = true;
+}
+
 push_quad :: (usage: Buffer_Region_Usage,
         p0: Vector3, p1: Vector3, p2: Vector3, p3: Vector3,
         c0: Vector4 = {}, c1: Vector4 = {}, c2: Vector4 = {}, c3: Vector4 = {},
@@ -397,13 +408,13 @@ push_quad :: (usage: Buffer_Region_Usage,
     vertex_region := *vertex_data.vertex_regions[usage];
     index_region  := *vertex_data.index_regions[usage];
 
+    base_vertex := vertex_region.storage.count;
     array_add(*vertex_region.storage, {p0, c0, uv0}, {p1, c1, uv1}, {p2, c2, uv2}, {p3, c3, uv3});
     vertex_region.dirty = true;
 
-    base := index_region.storage.count/6*4;
-    indices := u16.[0, 1, 2, 2, 3, 0];
+    indices := u32.[0, 1, 2, 2, 3, 0];
     for * indices {
-        it.* += xx base;
+        it.* += xx base_vertex;
     }
     array_add(*index_region.storage, ..indices);
     index_region.dirty = true;
@@ -478,6 +489,39 @@ push_static_mesh_data :: () {
                        #run srgb({0.9, 0.9, 0.9, 0.3}),
                        #run srgb({0.9, 0.9, 0.9, 0.3}),
     );
+
+    tris := 0;
+    for y: 0..heightmap.height-2 {
+        for x: 0..heightmap.width-2 {
+            // v0       v1
+            //  --------
+            // |       /|
+            // |      / |
+            // |     /  |
+            // |    /   |
+            // |   /    |
+            // |  /     |
+            // | /      |
+            // |/       |
+            //  --------
+            // v2       v3
+            //
+            // triangle #1: v0, v1, v2
+            // triangle #2: v1, v3, v2
+
+            v0_idx := y*heightmap.width + x;
+            v0 := heightmap.vertices[v0_idx];
+            v1 := heightmap.vertices[v0_idx + 1];
+            v2 := heightmap.vertices[v0_idx + heightmap.width];
+            v3 := heightmap.vertices[v0_idx + heightmap.width + 1];
+
+            push_triangle(.STATIC, v0.position, v1.position, v2.position, v0.color, v1.color, v2.color);
+            push_triangle(.STATIC, v1.position, v3.position, v2.position, v1.color, v3.color, v2.color);
+            tris += 2;
+        }
+    }
+
+    log("pushed % triangles", tris);
 }
 
 push_dynamic_mesh_data :: () {
@@ -802,6 +846,7 @@ create_device :: () -> bool {
     features_to_use := VkPhysicalDeviceFeatures2.{
         features = VkPhysicalDeviceFeatures.{
             samplerAnisotropy = physical_device_features.features.samplerAnisotropy,
+            fillModeNonSolid = physical_device_features.features.fillModeNonSolid,
         },
     };
 
@@ -887,7 +932,9 @@ create_swapchain_and_image_views :: () -> bool {
     }
 
     surface_capabilities: VkSurfaceCapabilitiesKHR;
-    VK_CHECK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical_device, surface, *surface_capabilities));
+    result = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical_device, surface, *surface_capabilities);
+    if result == .ERROR_SURFACE_LOST_KHR return false;  // happens sometimes when window is closed
+    VK_CHECK(result, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
 
     swapchain_extent = surface_capabilities.currentExtent;
     if swapchain_extent.width == U32_MAX {
@@ -1164,6 +1211,7 @@ create_graphics_pipeline :: () -> bool {
                 frontFace   = .CLOCKWISE,  // maybe i'll change this to CCW later.. hmm
                 lineWidth   = 1.0,         // > 1.0 requires wideLines GPU feature
                 // cullMode    = .NONE,       // for debugging
+                polygonMode = .LINE,
             }].data,
         pMultisampleState = VkPipelineMultisampleStateCreateInfo.[
             // todo: requires enabling a physical device feature, disabled for now
@@ -1616,15 +1664,48 @@ destroy_staged_buffer :: (device_buffer: *Device_Buffer, device_buffer_staging: 
     destroy_buffer(device_buffer_staging);
 }
 
-// create_texture_image_staging_buffer :: () -> bool {
+load_heightmap_from_image :: (filepath: string) -> bool {
+    w, h, channels: s32;
+    pixels := stbi_load(filepath.data, *w, *h, *channels, xx STBI.grey);
+    if !pixels return false;
+    defer stbi_image_free(pixels);
 
-// }
+    log("Loaded heightmap: % (% x %, % channels)", filepath, w, h, channels);
 
-// destroy_texture_image_staging_buffer :: () {
-//     //vkDestroyBuffer(device, texture_image_staging.buffer, null);
-//     //vkFreeMemory(device, texture_image_staging.memory, null);
-//     //texture_image_staging = .{};
-// }
+    heightmap.width = clamp(w, 0, 512);
+    heightmap.height = clamp(h, 0, 512);
+
+    array_reserve(*heightmap.vertices, heightmap.width * heightmap.height);
+
+    // apply a scale+shift to the height data
+    y_scale := 0.5; //32.0 / 256.0; //64.0 / 256.0;
+    y_shift := -64.0; //16.0;
+    xz_scale := 8.0;
+    for ty: 0..heightmap.height-1 {
+        for tx: 0..heightmap.width-1 {
+            // retrieve texel for (i,j) tex coord
+            texel := pixels + (ty*w + tx);
+            // raw height at coordinate
+            raw_y := texel[0];
+            elevation := raw_y/255.0;
+
+            // vertex
+            vertex := Vertex.{
+                position = {
+                    x = -heightmap.width/2.0 + tx,
+                    y = raw_y * y_scale + y_shift,
+                    z = -heightmap.height/2.0 + ty,
+                },
+                // color = Vector4.{ tx/heightmap.width.(float), 0, xx ty/heightmap.width.(float), 1 },  // DEBUG: X/Z position
+                color = Vector4.{ elevation*0.5, elevation, 0, 1 },
+            };
+            vertex.position *= xz_scale;
+            array_add(*heightmap.vertices, vertex);
+        }
+    }
+
+    return true;
+}
 
 create_image :: (debug_name: string, width: int, height: int, format: VkFormat, tiling: VkImageTiling,
         usage: VkImageUsageFlags, properties: VkMemoryPropertyFlags, image: *Image) -> bool
@@ -1927,7 +2008,7 @@ sync_vertex_data_to_device :: (flight_frame_index: int, vertex_data: *Indexed_Bu
     }
     for * vertex_data.index_regions {
         if it.dirty {
-            bytes_in_use := it.storage.count * size_of(u16);
+            bytes_in_use := it.storage.count * size_of(u32);
             memcpy(index_buffer_staging.mapped + it.offset, it.storage.data, bytes_in_use);
             index_buffer_staging.dirty = true;
             it.dirty = false;
@@ -2109,7 +2190,7 @@ draw_frame :: (device: VkDevice) -> bool {
 
         vkCmdBindDescriptorSets(command_buffer, .GRAPHICS, pipeline_layout, 0, 1, *descriptor_sets[flight_frame_index], 0, null);
         vkCmdBindVertexBuffers(command_buffer, 0, 1, *vertex_buffer.buffer, VkDeviceSize.[xx 0].data);
-        vkCmdBindIndexBuffer(command_buffer, index_buffer.buffer, 0, .UINT16);
+        vkCmdBindIndexBuffer(command_buffer, index_buffer.buffer, 0, .UINT32);
         vkCmdDrawIndexed(command_buffer,
             indexCount    = xx vertex_data.index_regions[Buffer_Region_Usage.STATIC].storage.count,
             instanceCount = 1,
@@ -2119,7 +2200,7 @@ draw_frame :: (device: VkDevice) -> bool {
         vkCmdDrawIndexed(command_buffer,
             indexCount    = xx vertex_data.index_regions[Buffer_Region_Usage.DYNAMIC].storage.count,
             instanceCount = 1,
-            firstIndex    = xx (vertex_data.index_regions[Buffer_Region_Usage.DYNAMIC].offset / size_of(u16)),
+            firstIndex    = xx (vertex_data.index_regions[Buffer_Region_Usage.DYNAMIC].offset / size_of(u32)),
             vertexOffset  = xx (vertex_data.vertex_regions[Buffer_Region_Usage.DYNAMIC].offset / size_of(Vertex)),
             firstInstance = 0);
     }
