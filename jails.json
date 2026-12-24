@@ -1,11 +1,4 @@
 {
-    "roots": [
-        "src/main.jai"
-    ],
-    "local_modules": [
-        "C:/dojo/jai-modules"
-    ],
-    "build_root": "build.jai",
-    "auto_insert_parentheses": true,
+    "auto_insert_parentheses": false,
     "use_symbols_from_local_modules": true
 }
