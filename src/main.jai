@@ -34,8 +34,23 @@ srgb :: (color: Vector4) -> Vector4 {
     }
 }
 
-PURPLE :: Vector4.{ 0.5, 0.2, 0.8, 1.0 };
-PURPLE_LINEAR :: #run srgb(PURPLE);
+PURPLE         :: Vector4.{ 0.5, 0.2, 0.8, 1.0 };
+SKY_BLUE       :: Vector4.{ 0.5, 0.7, 1.0, 1.0 };
+WATER_BLUE     :: Vector4.{ 0.2, 0.4, 0.7, 1.0 };
+BEACH_BROWN    :: Vector4.{ 0.7, 0.6, 0.3, 1.0 };
+GRASS_GREEN    :: Vector4.{ 0.2, 0.4, 0.0, 1.0 };
+LOW_ROCK_GRAY  :: Vector4.{ 0.5, 0.4, 0.3, 1.0 };
+HIGH_ROCK_GRAY :: Vector4.{ 0.6, 0.6, 0.6, 1.0 };
+SNOW_WHITE     :: Vector4.{ 0.9, 0.9, 1.0, 1.0 };
+
+PURPLE_LINEAR         :: #run srgb(PURPLE);
+SKY_BLUE_LINEAR       :: #run srgb(SKY_BLUE);
+WATER_BLUE_LINEAR     :: #run srgb(WATER_BLUE);
+BEACH_BROWN_LINEAR    :: #run srgb(BEACH_BROWN);
+GRASS_GREEN_LINEAR    :: #run srgb(GRASS_GREEN);
+LOW_ROCK_GRAY_LINEAR  :: #run srgb(LOW_ROCK_GRAY);
+HIGH_ROCK_GRAY_LINEAR :: #run srgb(HIGH_ROCK_GRAY);
+SNOW_WHITE_LINEAR     :: #run srgb(SNOW_WHITE);
 
 DEBUG                 :: true;
 FRAMES_IN_FLIGHT      :: 2;
@@ -1211,7 +1226,7 @@ create_graphics_pipeline :: () -> bool {
                 frontFace   = .CLOCKWISE,  // maybe i'll change this to CCW later.. hmm
                 lineWidth   = 1.0,         // > 1.0 requires wideLines GPU feature
                 // cullMode    = .NONE,       // for debugging
-                polygonMode = .LINE,
+                // polygonMode = .LINE,
             }].data,
         pMultisampleState = VkPipelineMultisampleStateCreateInfo.[
             // todo: requires enabling a physical device feature, disabled for now
@@ -1680,7 +1695,7 @@ load_heightmap_from_image :: (filepath: string) -> bool {
     // apply a scale+shift to the height data
     y_scale := 0.5; //32.0 / 256.0; //64.0 / 256.0;
     y_shift := -64.0; //16.0;
-    xz_scale := 8.0;
+    xz_scale := 1.0; //8.0;
     for ty: 0..heightmap.height-1 {
         for tx: 0..heightmap.width-1 {
             // retrieve texel for (i,j) tex coord
@@ -1689,6 +1704,21 @@ load_heightmap_from_image :: (filepath: string) -> bool {
             raw_y := texel[0];
             elevation := raw_y/255.0;
 
+            color: Vector4;
+            if elevation < 0.25 {
+                color = WATER_BLUE_LINEAR;
+            } else if elevation < 0.26 {
+                color = BEACH_BROWN_LINEAR;
+            } else if elevation < 0.35 {
+                color = GRASS_GREEN_LINEAR;
+            } else if elevation < 0.40 {
+                color = LOW_ROCK_GRAY_LINEAR;
+            } else if elevation < 0.50 {
+                color = HIGH_ROCK_GRAY_LINEAR;
+            } else {
+                color = SNOW_WHITE_LINEAR;
+            }
+
             // vertex
             vertex := Vertex.{
                 position = {
@@ -1696,8 +1726,8 @@ load_heightmap_from_image :: (filepath: string) -> bool {
                     y = raw_y * y_scale + y_shift,
                     z = -heightmap.height/2.0 + ty,
                 },
+                color = color,
                 // color = Vector4.{ tx/heightmap.width.(float), 0, xx ty/heightmap.width.(float), 1 },  // DEBUG: X/Z position
-                color = Vector4.{ elevation*0.5, elevation, 0, 1 },
             };
             vertex.position *= xz_scale;
             array_add(*heightmap.vertices, vertex);
@@ -2145,7 +2175,7 @@ draw_frame :: (device: VkDevice) -> bool {
     // vkCmdPipelineBarrier(command_buffer, .TRANSFER_BIT, .TRANSFER_BIT, 0, 0, null, 0, null,
     //     1, *image_memory_barrier);
 
-    clear_color := VkClearColorValue.{ _float32=PURPLE_LINEAR.component };
+    clear_color := VkClearColorValue.{ _float32=SKY_BLUE_LINEAR.component };
 
     // vkCmdClearColorImage(command_buffer, swapchain_images[swapchain_image_index],
     //     .TRANSFER_DST_OPTIMAL, *clear_color, 1, *subresource_range);
