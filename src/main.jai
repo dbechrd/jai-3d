@@ -132,6 +132,7 @@ Vertex :: struct {
 };
 
 Buffer_Region_Usage :: enum {
+    TERRAIN_CHUNKS;
     STATIC;
     DYNAMIC;
     Count;
@@ -360,9 +361,10 @@ init :: (vertex_data: *Indexed_Buffer) {
     dont_resize := Allocator.{ proc = dont_resize_proc };
 
     HEIGHTMAP_VERTS :: (512-1)*(512-1)*2*3;  // heightmap is 512x512, 2 triangles per cell, 3 vertices each
-    MAX_ELEMENTS :: int.[
-        1024 + HEIGHTMAP_VERTS,  // Static
-        1024                     // Dynamic
+    MAX_ELEMENTS: [Buffer_Region_Usage.Count] int : [
+        HEIGHTMAP_VERTS,  // Terrain Chunks
+        1024,             // Static
+        1024              // Dynamic
     ];
 
     log("static max = %", MAX_ELEMENTS[0]);
@@ -530,8 +532,8 @@ push_static_mesh_data :: () {
             v2 := heightmap.vertices[v0_idx + heightmap.width];
             v3 := heightmap.vertices[v0_idx + heightmap.width + 1];
 
-            push_triangle(.STATIC, v0.position, v1.position, v2.position, v0.color, v1.color, v2.color);
-            push_triangle(.STATIC, v1.position, v3.position, v2.position, v1.color, v3.color, v2.color);
+            push_triangle(.TERRAIN_CHUNKS, v0.position, v1.position, v2.position, v0.color, v1.color, v2.color);
+            push_triangle(.TERRAIN_CHUNKS, v1.position, v3.position, v2.position, v1.color, v3.color, v2.color);
             tris += 2;
         }
     }
@@ -2221,18 +2223,14 @@ draw_frame :: (device: VkDevice) -> bool {
         vkCmdBindDescriptorSets(command_buffer, .GRAPHICS, pipeline_layout, 0, 1, *descriptor_sets[flight_frame_index], 0, null);
         vkCmdBindVertexBuffers(command_buffer, 0, 1, *vertex_buffer.buffer, VkDeviceSize.[xx 0].data);
         vkCmdBindIndexBuffer(command_buffer, index_buffer.buffer, 0, .UINT32);
-        vkCmdDrawIndexed(command_buffer,
-            indexCount    = xx vertex_data.index_regions[Buffer_Region_Usage.STATIC].storage.count,
-            instanceCount = 1,
-            firstIndex    = 0,
-            vertexOffset  = 0,
-            firstInstance = 0);
-        vkCmdDrawIndexed(command_buffer,
-            indexCount    = xx vertex_data.index_regions[Buffer_Region_Usage.DYNAMIC].storage.count,
-            instanceCount = 1,
-            firstIndex    = xx (vertex_data.index_regions[Buffer_Region_Usage.DYNAMIC].offset / size_of(u32)),
-            vertexOffset  = xx (vertex_data.vertex_regions[Buffer_Region_Usage.DYNAMIC].offset / size_of(Vertex)),
-            firstInstance = 0);
+        for vertex_data.vertex_regions {
+            vkCmdDrawIndexed(command_buffer,
+                indexCount    = xx vertex_data.index_regions[it_index].storage.count,
+                instanceCount = 1,
+                firstIndex    = xx (vertex_data.index_regions[it_index].offset / size_of(u32)),
+                vertexOffset  = xx (vertex_data.vertex_regions[it_index].offset / size_of(Vertex)),
+                firstInstance = 0);
+        }
     }
     vkCmdEndRenderPass(command_buffer);
 
