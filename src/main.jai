@@ -1,5 +1,28 @@
 // todo: https://learnopengl.com/Guest-Articles/2021/Tessellation/Height-map
 
+// Roey / vblanco (original "use modern Vulkan" discussion)
+// https://discord.com/channels/661732390355337246/661732390355337249/1576228462677463121
+
+// Dynamic topology (triangles vs. triangle list)
+//   (core in 1.3)
+//   VkPipelineDynamicStateCreateInfo::pDynamicStates += VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY
+//   vkCmdSetPrimitiveTopology(TRIANGLE_LIST / TRIANGLE_STRIP)
+//   vkCmdSetPrimitiveRestartEnable(cmd, ifx strip then true else false);
+
+// Uniform/storage buffers
+//   Buffer Device Address (BDA)
+//   Enable bufferDeviceAddress (core in 1.2)
+//   Create buffers with VK_BUFFER_USAGE_SHARED_DEVICE_ADDRESS_BIT
+//   Query address with vkGetBufferDeviceAddress()
+//   Send the u64 ptr to shader via vkCmdPushConstants
+
+// Textures/samplers
+//   VK_EXT_descriptor_indexing (core in 1.2)
+//   "Bindless" descriptor indexing
+//     Use UPDATE_AFTER_BIND | PARTIALLY_BOUND
+//     A single desriptor set with unbounded array of textures/samplers (uniform Sampler2D globalTextures[];)
+//     Pass uint textureIdx via push constants
+
 #import "Basic";
 #import "Math";
 #import "String";
@@ -11,7 +34,7 @@
 
 #import "Window_Creation";
 #import "Input";
-#import "Vulkan";
+#import "vulkan-bindings";
 #import "stb_image";
 #import "Srgb";
 
@@ -644,7 +667,7 @@ debug_callback :: (flags: VkDebugReportFlagsEXT, objType: VkDebugReportObjectTyp
 log_available_vulkan_extensions :: () -> bool {
     log("Enumerating instance extensions.");
 
-    extensions, result := vkEnumerateInstanceExtensionProperties(null,, temp);
+    result, extensions := vkEnumerateInstanceExtensionProperties(null,, temp);
     if result == .INCOMPLETE {
         log_warning("Enumerating instance extensions returned INCOMPLETE on second query. Continuing anyway.");
     } else {
@@ -662,7 +685,7 @@ log_available_vulkan_extensions :: () -> bool {
 log_available_vulkan_instance_layers :: () -> bool {
     log("Enumerating instance layers.");
 
-    instance_layers, result := vkEnumerateInstanceLayerProperties(,, temp);
+    result, instance_layers := vkEnumerateInstanceLayerProperties(,, temp);
     if result == .INCOMPLETE {
         log_warning("Enumerating instance layers returned INCOMPLETE on second query. Continuing anyway.");
     } else {
@@ -803,7 +826,7 @@ destroy_surface :: () {
 create_device :: () -> bool {
     log("Enumerating physical devices.");
 
-    physical_devices, result := vkEnumeratePhysicalDevices(instance,, temp);
+    result, physical_devices := vkEnumeratePhysicalDevices(instance,, temp);
     if result == .INCOMPLETE {
         log_warning("Enumerating physical devices returned INCOMPLETE on second query. Continuing anyway.");
     } else {
@@ -909,7 +932,7 @@ destroy_device :: () {
 }
 
 create_swapchain_and_image_views :: () -> bool {
-    surface_formats, result := vkGetPhysicalDeviceSurfaceFormatsKHR(physical_device, surface,, temp);
+    result, surface_formats := vkGetPhysicalDeviceSurfaceFormatsKHR(physical_device, surface,, temp);
     if result != .SUCCESS {
         log_error("Querying physical device surface formats failed: %.", result);
         return false;
@@ -933,7 +956,7 @@ create_swapchain_and_image_views :: () -> bool {
 
     // Use mailbox if possible, otherwise FIFO
     present_mode: VkPresentModeKHR = .FIFO_KHR;
-    present_modes:, result = vkGetPhysicalDeviceSurfacePresentModesKHR(physical_device, surface,, temp);
+    result=, present_modes:= vkGetPhysicalDeviceSurfacePresentModesKHR(physical_device, surface,, temp);
 
     swapchain_image_count: u32 = 2;
     if result == .SUCCESS {
@@ -985,7 +1008,7 @@ create_swapchain_and_image_views :: () -> bool {
     VK_CHECK(vkCreateSwapchainKHR(device, *swapchain_create_info, null, *swapchain));
     set_object_name(swapchain, "Swapchain");
 
-    swapchain_images, result = vkGetSwapchainImagesKHR(device, swapchain);
+    result, swapchain_images = vkGetSwapchainImagesKHR(device, swapchain);
     VK_CHECK(result, "GetSwapchainImagesKHR");
 
     assert(swapchain_images.count == swapchain_image_count);
@@ -1282,6 +1305,8 @@ create_graphics_pipeline :: () -> bool {
                     .VIEWPORT,
                     .SCISSOR,
                     //.BLEND_CONSTANTS,
+                    //.PRIMITIVE_TOPOLOGY,
+                    //.PRIMITIVE_RESTART_ENABLE,
                 ].data,
             }].data,
         layout = pipeline_layout,
@@ -2223,6 +2248,9 @@ draw_frame :: (device: VkDevice) -> bool {
         vkCmdBindDescriptorSets(command_buffer, .GRAPHICS, pipeline_layout, 0, 1, *descriptor_sets[flight_frame_index], 0, null);
         vkCmdBindVertexBuffers(command_buffer, 0, 1, *vertex_buffer.buffer, VkDeviceSize.[xx 0].data);
         vkCmdBindIndexBuffer(command_buffer, index_buffer.buffer, 0, .UINT32);
+
+        // TODO: VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY / vkCmdSetPrimitiveTopology() per vertex_region (for triangle lists)
+
         for vertex_data.vertex_regions {
             vkCmdDrawIndexed(command_buffer,
                 indexCount    = xx vertex_data.index_regions[it_index].storage.count,

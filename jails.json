@@ -1,4 +1,4 @@
 {
     "auto_insert_parentheses": false,
-    "use_symbols_from_local_modules": true
+    "auto_insert_assignment": false
 }

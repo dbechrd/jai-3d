@@ -1,0 +1,3 @@
+[submodule "modules/vulkan-bindings"]
+	path = modules/vulkan-bindings
+	url = git@github.com:dbechrd/vulkan-bindings.git
