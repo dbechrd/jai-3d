@@ -155,9 +155,9 @@ Vertex :: struct {
 };
 
 Buffer_Region_Usage :: enum {
-    TERRAIN_CHUNKS;
     STATIC;
     DYNAMIC;
+    TERRAIN_CHUNKS;
     Count;
 }
 Buffer_Region :: struct (Element_Type: Type) {
@@ -383,26 +383,24 @@ init :: (vertex_data: *Indexed_Buffer) {
     }
     dont_resize := Allocator.{ proc = dont_resize_proc };
 
-    HEIGHTMAP_VERTS :: (HEIGHTMAP_CHUNK_MAX_WIDTH-1)*(HEIGHTMAP_CHUNK_MAX_WIDTH-1)*2*3;  // heightmap is 512x512, 2 triangles per cell, 3 vertices each
-    MAX_ELEMENTS: [Buffer_Region_Usage.Count] int : [
-        HEIGHTMAP_VERTS,  // Terrain Chunks
-        1024,             // Static
-        1024              // Dynamic
-    ];
+    region_max_verts : [Buffer_Region_Usage.Count] int;
+    region_max_verts[Buffer_Region_Usage.STATIC        ] = 1024;
+    region_max_verts[Buffer_Region_Usage.DYNAMIC       ] = 1024;
+    region_max_verts[Buffer_Region_Usage.TERRAIN_CHUNKS] = (HEIGHTMAP_CHUNK_MAX_WIDTH-1)*(HEIGHTMAP_CHUNK_MAX_WIDTH-1)*2*3;  // 2 triangles per cell, 3 vertices each
 
-    log("static max = %", MAX_ELEMENTS[0]);
+    log("static max = %", region_max_verts[0]);
 
     offset := 0;
     for * vertex_data.vertex_regions {
         it.offset = offset;
-        array_reserve(*it.storage, MAX_ELEMENTS[it_index]);
+        array_reserve(*it.storage, region_max_verts[it_index]);
         it.storage.allocator = dont_resize;
         offset += it.storage.allocated;
     }
     offset = 0;
     for * vertex_data.index_regions {
         it.offset = offset;
-        array_reserve(*it.storage, MAX_ELEMENTS[it_index]);
+        array_reserve(*it.storage, region_max_verts[it_index]);
         it.storage.allocator = dont_resize;
         offset += it.storage.allocated;
     }
@@ -603,14 +601,15 @@ push_dynamic_mesh_data :: () {
 
 log_fps :: () {
     if frame_number % 100 == 0 {
-        set_window_title(window, tprint(
-            "3d - dt: % ms, % fps, static: %/%, dynamic: %/%",
-            delta_time * 1000, smooth_fps,
-            vertex_data.vertex_regions[Buffer_Region_Usage.STATIC].storage.count,
-            vertex_data.index_regions [Buffer_Region_Usage.STATIC].storage.count,
-            vertex_data.vertex_regions[Buffer_Region_Usage.DYNAMIC].storage.count,
-            vertex_data.index_regions [Buffer_Region_Usage.DYNAMIC].storage.count,
-        ));
+        builder: String_Builder;
+        print_to_builder(*builder, "3d - dt: % ms, % fps", delta_time * 1000, smooth_fps);
+        for vertex_data.vertex_regions {
+            vtx := it.storage.count;
+            idx := vertex_data.index_regions[it_index].storage.count;
+            print_to_builder(*builder, ", %: %/%", it_index.(Buffer_Region_Usage), vtx, idx);
+        }
+        title := builder_to_string(*builder);
+        set_window_title(window, title);
     }
     // log("fps split: % -> % % % %", smooth_fps, smooth_fps_thousands, smooth_fps_hundreds, smooth_fps_tens, smooth_fps_ones);
 }
