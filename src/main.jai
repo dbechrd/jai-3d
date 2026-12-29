@@ -708,7 +708,7 @@ create_instance :: () -> bool {
         applicationVersion = VK_MAKE_VERSION(1, 0, 0),
         pEngineName        = "No Engine",
         engineVersion      = VK_MAKE_VERSION(1, 0, 0),
-        apiVersion         = VK_API_VERSION_1_1,
+        apiVersion         = VK_API_VERSION_1_3,
     };
 
     // Create Vulkan Instance
@@ -1233,6 +1233,8 @@ create_graphics_pipeline :: () -> bool {
                     }].data,
             }].data,
         pInputAssemblyState = VkPipelineInputAssemblyStateCreateInfo.[
+            // note: we're using dynamic topology/primitive restart, but topology should be set to
+            //       something in the same topology class as the intended dynamic state(s)
             {
                 topology = .TRIANGLE_LIST,
             }].data,
@@ -1299,14 +1301,14 @@ create_graphics_pipeline :: () -> bool {
         pDynamicState = VkPipelineDynamicStateCreateInfo.[
             {
                 //----------------------------------------------
-                dynamicStateCount = 2,  // v MUST MATCH ARRAY v
+                dynamicStateCount = 4,  // v MUST MATCH ARRAY v
                 //----------------------------------------------
                 pDynamicStates = VkDynamicState.[
                     .VIEWPORT,
                     .SCISSOR,
                     //.BLEND_CONSTANTS,
-                    //.PRIMITIVE_TOPOLOGY,
-                    //.PRIMITIVE_RESTART_ENABLE,
+                    .PRIMITIVE_TOPOLOGY,
+                    .PRIMITIVE_RESTART_ENABLE,
                 ].data,
             }].data,
         layout = pipeline_layout,
@@ -2250,6 +2252,9 @@ draw_frame :: (device: VkDevice) -> bool {
         vkCmdBindIndexBuffer(command_buffer, index_buffer.buffer, 0, .UINT32);
 
         // TODO: VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY / vkCmdSetPrimitiveTopology() per vertex_region (for triangle lists)
+        strip := false;
+        vkCmdSetPrimitiveTopology(command_buffer, ifx strip then .TRIANGLE_STRIP else .TRIANGLE_LIST);
+        vkCmdSetPrimitiveRestartEnable(command_buffer, ifx strip then VK_TRUE else VK_FALSE);
 
         for vertex_data.vertex_regions {
             vkCmdDrawIndexed(command_buffer,
