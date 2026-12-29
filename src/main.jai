@@ -77,6 +77,7 @@ SNOW_WHITE_LINEAR     :: #run srgb(SNOW_WHITE);
 
 DEBUG                 :: true;
 FRAMES_IN_FLIGHT      :: 2;
+HEIGHTMAP_CHUNK_MAX_WIDTH :: 512;
 //COMMAND_POOL_COUNT    :: FRAMES_IN_FLIGHT * WORKER_THREADS * ACTIVE_QUEUE_FAMILIES;
 
 debug_callback_handle: VkDebugReportCallbackEXT;
@@ -120,7 +121,6 @@ Mappable_Device_Buffer :: struct {
     buffer: VkBuffer;
     memory: VkDeviceMemory;  // persistent; mapped at creation, unmapped implicitly when freed
     mapped: *void;
-    dirty: bool;
 }
 Image :: struct {
     image: VkImage;
@@ -307,7 +307,7 @@ main :: () {
         last_frame_start = timer;
         now += delta_time;
         fps = 1.0 / xx delta_time;
-        smooth_fps = smooth_fps * 0.999 + fps * 0.001;
+        smooth_fps = smooth_fps * 0.99 + fps * 0.01;
 
         // if frame_number % 100 == 0 {
         //     log("frame: %, elapsed_ms: %, fps: %, smooth_fps: %", frame_number, delta_time * 1000, fps, smooth_fps);
@@ -383,7 +383,7 @@ init :: (vertex_data: *Indexed_Buffer) {
     }
     dont_resize := Allocator.{ proc = dont_resize_proc };
 
-    HEIGHTMAP_VERTS :: (512-1)*(512-1)*2*3;  // heightmap is 512x512, 2 triangles per cell, 3 vertices each
+    HEIGHTMAP_VERTS :: (HEIGHTMAP_CHUNK_MAX_WIDTH-1)*(HEIGHTMAP_CHUNK_MAX_WIDTH-1)*2*3;  // heightmap is 512x512, 2 triangles per cell, 3 vertices each
     MAX_ELEMENTS: [Buffer_Region_Usage.Count] int : [
         HEIGHTMAP_VERTS,  // Terrain Chunks
         1024,             // Static
@@ -599,6 +599,9 @@ push_dynamic_mesh_data :: () {
         cursor.y = bottom_left.y;
         cursor.x += size.x * 1.5;
     }
+}
+
+log_fps :: () {
     if frame_number % 100 == 0 {
         set_window_title(window, tprint(
             "3d - dt: % ms, % fps, static: %/%, dynamic: %/%",
@@ -610,7 +613,6 @@ push_dynamic_mesh_data :: () {
         ));
     }
     // log("fps split: % -> % % % %", smooth_fps, smooth_fps_thousands, smooth_fps_hundreds, smooth_fps_tens, smooth_fps_ones);
-
 }
 
 // Pass a pointer to intercept if you want to do manual clean-up instead of the macro auto-returning
@@ -1564,10 +1566,11 @@ transfer_queue_begin :: (flight_frame_index: int) -> bool {
     return true;
 }
 
-transfer_queue_copy_buffer_to_buffer :: (flight_frame_index: int, src: VkBuffer, dst: VkBuffer, size: int) {
+// TODO: Maybe take copy_regions: [] Copy_Region and if it's empty, do a full buffer copy?
+transfer_queue_copy_buffer_to_buffer :: (flight_frame_index: int, src: VkBuffer, dst: VkBuffer, size: int, offset: u64 = 0) {
     buffer_copy := VkBufferCopy.{
-        srcOffset = 0,
-        dstOffset = 0,
+        srcOffset = offset,
+        dstOffset = offset,
         size = xx size,
     };
     vkCmdCopyBuffer(transfer_command_buffers[flight_frame_index], src, dst, 1, *buffer_copy);
@@ -1716,8 +1719,8 @@ load_heightmap_from_image :: (filepath: string) -> bool {
 
     log("Loaded heightmap: % (% x %, % channels)", filepath, w, h, channels);
 
-    heightmap.width = clamp(w, 0, 512);
-    heightmap.height = clamp(h, 0, 512);
+    heightmap.width = clamp(w, 0, HEIGHTMAP_CHUNK_MAX_WIDTH);
+    heightmap.height = clamp(h, 0, HEIGHTMAP_CHUNK_MAX_WIDTH);
 
     array_reserve(*heightmap.vertices, heightmap.width * heightmap.height);
 
@@ -2057,36 +2060,44 @@ to_radians :: (degrees: float) -> float {
 printed := false;
 
 sync_vertex_data_to_device :: (flight_frame_index: int, vertex_data: *Indexed_Buffer, did_transfer: *bool) -> bool {
+    vertex_dirty, index_dirty: bool;
     for * vertex_data.vertex_regions {
         if it.dirty {
             bytes_in_use := it.storage.count * size_of(Vertex);
             memcpy(vertex_buffer_staging.mapped + it.offset, it.storage.data, bytes_in_use);
-            vertex_buffer_staging.dirty = true;
-            it.dirty = false;
+            vertex_dirty = true;
         }
     }
     for * vertex_data.index_regions {
         if it.dirty {
             bytes_in_use := it.storage.count * size_of(u32);
             memcpy(index_buffer_staging.mapped + it.offset, it.storage.data, bytes_in_use);
-            index_buffer_staging.dirty = true;
-            it.dirty = false;
+            index_dirty = true;
         }
     }
 
-    dirty := vertex_buffer_staging.dirty || index_buffer_staging.dirty;
-    if dirty {
+    if vertex_dirty || index_dirty {
         if !transfer_queue_begin(flight_frame_index) return false;
-        if vertex_buffer_staging.dirty {
-            transfer_queue_copy_buffer_to_buffer(flight_frame_index, vertex_buffer_staging.buffer, vertex_buffer.buffer, vertex_buffer.size);
-            vertex_buffer_staging.dirty = false;
+        if vertex_dirty {
+            for * vertex_data.vertex_regions {
+                if it.dirty {
+                    bytes_in_use := it.storage.count * size_of(Vertex);
+                    transfer_queue_copy_buffer_to_buffer(flight_frame_index, vertex_buffer_staging.buffer, vertex_buffer.buffer, bytes_in_use, xx it.offset);
+                    it.dirty = false;
+                }
+            }
         }
-        if index_buffer_staging.dirty {
-            transfer_queue_copy_buffer_to_buffer(flight_frame_index, index_buffer_staging.buffer, index_buffer.buffer, index_buffer.size);
-            index_buffer_staging.dirty = false;
+        if index_dirty {
+            for * vertex_data.index_regions {
+                if it.dirty {
+                    bytes_in_use := it.storage.count * size_of(u32);
+                    memcpy(index_buffer_staging.mapped + it.offset, it.storage.data, bytes_in_use);
+                    transfer_queue_copy_buffer_to_buffer(flight_frame_index, index_buffer_staging.buffer, index_buffer.buffer, bytes_in_use, xx it.offset);
+                    it.dirty = false;
+                }
+            }
         }
         if !transfer_queue_submit(flight_frame_index) return false;
-
         did_transfer.* = true;
     }
 
@@ -2168,6 +2179,7 @@ draw_frame :: (device: VkDevice) -> bool {
     set_object_name(render_command_buffers[flight_frame_index], tprint("Render Command Buffer #%", flight_frame_index));  // resetting the pool clears the buffer names.. -_-
 
     push_dynamic_mesh_data();
+    log_fps();
 
     did_transfer := false;
     if !sync_vertex_data_to_device(flight_frame_index, *vertex_data, *did_transfer) return false;
@@ -2257,6 +2269,7 @@ draw_frame :: (device: VkDevice) -> bool {
         vkCmdSetPrimitiveRestartEnable(command_buffer, ifx strip then VK_TRUE else VK_FALSE);
 
         for vertex_data.vertex_regions {
+            // if xx it_index == Buffer_Region_Usage.TERRAIN_CHUNKS continue;
             vkCmdDrawIndexed(command_buffer,
                 indexCount    = xx vertex_data.index_regions[it_index].storage.count,
                 instanceCount = 1,
