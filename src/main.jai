@@ -201,12 +201,14 @@ Camera :: struct {
     position := Vector3.{ 0.0, 2.0, 6.0 };
     forward  := Vector3.{ 0.0,-0.2,-1.0 };
     up       := Vector3.{ 0.0, 1.0, 0.0 };
-    speed    : float = 50.0; //10.0;
+    speed    : float = 30.0; //10.0;
+    rotate_speed : float = 3.0;
 }
 camera: Camera;
 
 Input_Cmd :: struct {
     forward, back, left, right, up, down: bool;
+    rotate: bool;
 }
 input_cmd: Input_Cmd;
 
@@ -332,6 +334,13 @@ main :: () {
                             case #char "D"; input_cmd.right   = xx it.key_pressed;
                             case #char "Q"; input_cmd.down    = xx it.key_pressed;
                             case #char "E"; input_cmd.up      = xx it.key_pressed;
+                            case .MOUSE_BUTTON_RIGHT;
+                                input_cmd.rotate = xx it.key_pressed;
+                                if input_cmd.rotate {
+                                    hide_cursor();
+                                } else {
+                                    show_cursor();
+                                }
                         }
                     }
                 // TODO: See "Mouse input" @ https://learnopengl.com/Getting-started/Camera
@@ -344,6 +353,18 @@ main :: () {
         if input_cmd.right   then camera.position += normalize(cross(camera.forward, camera.up)) * camera.speed * delta_time;
         if input_cmd.down    then camera.position -= camera.up * camera.speed * delta_time;
         if input_cmd.up      then camera.position += camera.up * camera.speed * delta_time;
+        if input_cmd.rotate {
+            set_mouse_pointer_position(window_size.width/2, window_size.height/2);
+
+            yaw: Quaternion;
+            set_from_axis_and_angle(*yaw, camera.up, xx (-mouse_delta_x * delta_time * camera.rotate_speed));
+            rotate(*camera.forward, yaw);
+
+            right := cross(camera.forward, camera.up);
+            pitch: Quaternion;
+            set_from_axis_and_angle(*pitch, right, xx (-mouse_delta_y * delta_time * camera.rotate_speed));
+            rotate(*camera.forward, pitch);
+        }
 
         // push_quad(.DYNAMIC, {-1.0, 0.1, -1.0},
         //                     { 1.0, 0.1, -1.0},
@@ -2115,7 +2136,7 @@ update_per_frame_data :: (flight_frame_index: int) {
     per_frame_data.model = identity_of(Matrix4);
     // per_frame_data.model = rotate(per_frame_data.model, quat);
 
-    x, y := get_mouse_pointer_position(window, false);
+    // x, y := get_mouse_pointer_position(window, false);
     per_frame_data.view = make_look_at_matrix(camera.position, camera.position + camera.forward, camera.up, false);
     per_frame_data.proj = make_projection_matrix(to_radians(45), swapchain_extent.width / swapchain_extent.height.(float), 0.1, 1000, depth_range_01=true);
     // per_frame_data.proj._22 *= -1;  // swap the y.. cus idk why. ugh.
@@ -2459,3 +2480,47 @@ set_object_name :: inline (object: VkFramebuffer        , name: string) { #if DE
 set_object_name :: inline (object: VkCommandPool        , name: string) { #if DEBUG { _set_object_name_helper(.COMMAND_POOL         ); } }
 set_object_name :: inline (object: VkSurfaceKHR         , name: string) { #if DEBUG { _set_object_name_helper(.SURFACE_KHR          ); } }
 set_object_name :: inline (object: VkSwapchainKHR       , name: string) { #if DEBUG { _set_object_name_helper(.SWAPCHAIN_KHR        ); } }
+
+show_cursor :: inline ()
+{
+    #if OS == .WINDOWS
+    {
+        win32 :: #import "Windows";
+        win32.ShowCursor (1);
+    }
+    else
+    {
+        // @Todo!
+    }
+}
+
+hide_cursor :: inline ()
+{
+    #if OS == .WINDOWS
+    {
+        win32 :: #import "Windows";
+        win32.ShowCursor (0);
+    }
+    else
+    {
+        // @Todo!
+    }
+}
+
+set_mouse_pointer_position :: inline (x : int, y : int)
+{
+    #if OS == .WINDOWS
+    {
+        // Windows module does not have SetCursorPos
+        // win32 :: #import "Windows";
+        // win32.SetCursorPos (xx x, xx y);
+        // Hugh...
+        user32 :: #library,system "User32";
+        SetCursorPos :: (x : s32, y : s32) -> s32 #foreign user32;
+        SetCursorPos (xx x, xx y);
+    }
+    else
+    {
+        // @Todo!
+    }
+}
