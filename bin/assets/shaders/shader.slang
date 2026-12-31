@@ -60,10 +60,14 @@ float4 fragMain(VertexOutput in) : SV_Target
     if (in.color.a == 0) {
         color = texAlbedo.Sample(in.uv);
     }
-    color.rgb += plot(in.sv_position.xy + float2(-fmod(in.time, SHINES_PER_SECOND)*in.window_size.x*SHINE_SPEED, 0), SHINE_THICKNESS, in.window_size.x/in.window_size.y);
-    // color = float4(in.uv, 0.0, 1.0);
 
-    // Show bary coords directly
+    // Silly shine
+    // color.rgb += plot(in.sv_position.xy + float2(-fmod(in.time, SHINES_PER_SECOND)*in.window_size.x*SHINE_SPEED, 0), SHINE_THICKNESS, in.window_size.x/in.window_size.y);
+
+    // Raw UVs
+    // return float4(in.uv, 0.0, 1.0);
+
+    // Raw bary coords
     // return float4(in.barycentric, 1.0);
 
     // // Use bary for fancy wireframe

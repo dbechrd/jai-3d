@@ -27,61 +27,9 @@
 //     Pass uint textureIdx via push constants
 
 DEBUG                     :: true;
-STOP_WHINING              :: false;  // sleep(1) in main loop to prevent coil whine
+STOP_WHINING              :: true;  // sleep(1) in main loop to prevent coil whine
 FRAMES_IN_FLIGHT          :: 2;
 HEIGHTMAP_CHUNK_MAX_WIDTH :: 512;
-
-#import "Basic";
-#import "Math";
-#import "String";
-#import "System";
-#import "File";
-
-#import "Print_Vars";
-#import "Lumberjack"()(WIN32_MSGBOX_ON_ERROR=true);
-
-#import "Window_Creation";
-#import "Input";
-#import "vulkan-bindings";
-#import "stb_image";
-#import "Srgb";
-
-#if OS ==.WINDOWS {
-    #import "Windows";
-    #run {
-        WR :: #import "Windows_Resources";
-        WR.disable_runtime_console();
-    }
-}
-
-// Enabling this makes gradients look weird.. hmm.
-SRGB :: false;
-
-srgb :: (color: Vector4) -> Vector4 {
-    #if SRGB {
-        return srgb_to_linear(color);
-    } else {
-        return color;
-    }
-}
-
-PURPLE         :: Vector4.{ 0.5, 0.2, 0.8, 1.0 };
-SKY_BLUE       :: Vector4.{ 0.5, 0.7, 1.0, 1.0 };
-WATER_BLUE     :: Vector4.{ 0.2, 0.4, 0.7, 1.0 };
-BEACH_BROWN    :: Vector4.{ 0.7, 0.6, 0.3, 1.0 };
-GRASS_GREEN    :: Vector4.{ 0.2, 0.4, 0.0, 1.0 };
-LOW_ROCK_GRAY  :: Vector4.{ 0.5, 0.4, 0.3, 1.0 };
-HIGH_ROCK_GRAY :: Vector4.{ 0.6, 0.6, 0.6, 1.0 };
-SNOW_WHITE     :: Vector4.{ 0.9, 0.9, 1.0, 1.0 };
-
-PURPLE_LINEAR         :: #run srgb(PURPLE);
-SKY_BLUE_LINEAR       :: #run srgb(SKY_BLUE);
-WATER_BLUE_LINEAR     :: #run srgb(WATER_BLUE);
-BEACH_BROWN_LINEAR    :: #run srgb(BEACH_BROWN);
-GRASS_GREEN_LINEAR    :: #run srgb(GRASS_GREEN);
-LOW_ROCK_GRAY_LINEAR  :: #run srgb(LOW_ROCK_GRAY);
-HIGH_ROCK_GRAY_LINEAR :: #run srgb(HIGH_ROCK_GRAY);
-SNOW_WHITE_LINEAR     :: #run srgb(SNOW_WHITE);
 
 //COMMAND_POOL_COUNT    :: FRAMES_IN_FLIGHT * WORKER_THREADS * ACTIVE_QUEUE_FAMILIES;
 
@@ -208,8 +156,14 @@ Camera :: struct {
     position := Vector3.{ 0.0, 2.0, 6.0 };
     forward  := Vector3.{ 0.0,-0.2,-1.0 };
     up       := Vector3.{ 0.0, 1.0, 0.0 };
-    speed    : float = 30.0; //10.0;
-    rotate_speed : float = 3.0;
+
+    impulse := 800.0;
+    velocity: Vector3;
+    drag := 0.05;
+
+    angular_impulse := 1.2;
+    angular_velocity: Vector3;
+    // angular_drag := 0.01;
 }
 camera: Camera;
 
@@ -354,22 +308,37 @@ main :: () {
             }
         }
 
-        if input_cmd.forward then camera.position += camera.forward * camera.speed * delta_time;
-        if input_cmd.back    then camera.position -= camera.forward * camera.speed * delta_time;
-        if input_cmd.left    then camera.position -= normalize(cross(camera.forward, camera.up)) * camera.speed * delta_time;
-        if input_cmd.right   then camera.position += normalize(cross(camera.forward, camera.up)) * camera.speed * delta_time;
-        if input_cmd.down    then camera.position -= camera.up * camera.speed * delta_time;
-        if input_cmd.up      then camera.position += camera.up * camera.speed * delta_time;
+        impulse: Vector3;
+        if input_cmd.forward then impulse += camera.forward;
+        if input_cmd.back    then impulse -= camera.forward;
+        if input_cmd.left    then impulse -= normalize(cross(camera.forward, camera.up));
+        if input_cmd.right   then impulse += normalize(cross(camera.forward, camera.up));
+        if input_cmd.down    then impulse -= camera.up;
+        if input_cmd.up      then impulse += camera.up;
+
+        camera.velocity += normalize(impulse) * camera.impulse * delta_time;
+        camera.velocity *= pow(camera.drag, delta_time * 5);
+        camera.position += camera.velocity * delta_time;
+
         if input_cmd.rotate {
             set_mouse_pointer_position(window_size.width/2, window_size.height/2);
 
+            // Effectively a scalar normalize
+            ang_impulse_x := -mouse_delta_x * camera.angular_impulse * delta_time;
+            ang_impulse_y := -mouse_delta_y * camera.angular_impulse * delta_time;
+
+            camera.angular_velocity.x = xx ang_impulse_x;
+            camera.angular_velocity.y = xx ang_impulse_y;
+
+            // camera.angular_velocity *= pow(camera.angular_drag, delta_time * 5);
+
             yaw: Quaternion;
-            set_from_axis_and_angle(*yaw, camera.up, xx (-mouse_delta_x * delta_time * camera.rotate_speed));
+            set_from_axis_and_angle(*yaw, camera.up, camera.angular_velocity.x);
             rotate(*camera.forward, yaw);
 
             right := cross(camera.forward, camera.up);
             pitch: Quaternion;
-            set_from_axis_and_angle(*pitch, right, xx (-mouse_delta_y * delta_time * camera.rotate_speed));
+            set_from_axis_and_angle(*pitch, right, camera.angular_velocity.y);
             rotate(*camera.forward, pitch);
         }
 
@@ -2574,3 +2543,28 @@ set_mouse_pointer_position :: inline (x : int, y : int)
         // @Todo!
     }
 }
+
+#import "Basic";
+#import "Math";
+#import "String";
+#import "System";
+#import "File";
+
+#import "Print_Vars";
+#import "Lumberjack"()(WIN32_MSGBOX_ON_ERROR=true);
+
+#import "Window_Creation";
+#import "Input";
+#import "vulkan-bindings";
+#import "stb_image";
+#import "Srgb";
+
+#if OS ==.WINDOWS {
+    #import "Windows";
+    #run {
+        WR :: #import "Windows_Resources";
+        WR.disable_runtime_console();
+    }
+}
+
+#load "color.jai";
