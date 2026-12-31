@@ -2,13 +2,14 @@ SRC_MAIN    :: "src/main.jai";      // main file to build
 EXE_NAME    :: "3d";                // required
 ICO_FILE    :: ""; //icon.ico";          // set to "" to disable
 IMPORT_DIR  :: "../jai-modules";    // this should probably be an array heh
-IPROF       :: false;               // enable on-screen performance profiler
-PERF_REPORT :: false;               // print perf report in build output
-CODEX       :: false;               // generate a Codex program complexity export
-VERBOSE     :: false;               // log debug info during build (apparently options.verbose is not a thing that works, mailed this)
 
-COMPILE_SHADERS :: true;
-DISASM_SHADERS  :: true;
+IS_JAILS        :: #exists(JAILS_DIAGNOSTICS_BUILD);
+IPROF           :: false;               // enable on-screen performance profiler
+PERF_REPORT     :: !IS_JAILS && false;  // print perf report in build output
+CODEX           :: !IS_JAILS && false;  // generate a Codex program complexity export
+VERBOSE         :: !IS_JAILS && false;  // log debug info during build (apparently options.verbose is not a thing that works, mailed this)
+COMPILE_SHADERS :: !IS_JAILS && true;   // compile slang shaders
+DISASM_SHADERS  :: !IS_JAILS && false;   // output Spir-V disassembly for shaders
 
 #run,stallable build();
 

@@ -27,7 +27,7 @@
 //     Pass uint textureIdx via push constants
 
 DEBUG                     :: true;
-STOP_WHINING              :: true;  // sleep(1) in main loop to prevent coil whine
+STOP_WHINING              := true;  // sleep(1) in main loop to prevent coil whine
 FRAMES_IN_FLIGHT          :: 2;
 HEIGHTMAP_CHUNK_MAX_WIDTH :: 512;
 
@@ -157,15 +157,21 @@ Camera :: struct {
     forward  := Vector3.{ 0.0,-0.2,-1.0 };
     up       := Vector3.{ 0.0, 1.0, 0.0 };
 
-    impulse := 800.0;
+    speed := 30.0;  // m/s
     velocity: Vector3;
-    drag := 0.05;
+    velocity_target: Vector3;
+    drag := 0.9;
 
-    angular_impulse := 1.2;
+    angular_speed := 0.002;
     angular_velocity: Vector3;
-    // angular_drag := 0.01;
 }
 camera: Camera;
+
+Player :: struct {
+    position := Vector3.{};
+    velocity: Vector3;
+    drag := 0.05;
+}
 
 Input_Cmd :: struct {
     forward, back, left, right, up, down: bool;
@@ -289,6 +295,7 @@ main :: () {
                     if !it.modifier_flags.packed {
                         if it.key_code == {
                             case .ESCAPE; quit = true;
+                            case #char "C"; if it.key_pressed then STOP_WHINING = !STOP_WHINING;
                             case #char "W"; input_cmd.forward = xx it.key_pressed;
                             case #char "S"; input_cmd.back    = xx it.key_pressed;
                             case #char "A"; input_cmd.left    = xx it.key_pressed;
@@ -308,29 +315,23 @@ main :: () {
             }
         }
 
-        impulse: Vector3;
-        if input_cmd.forward then impulse += camera.forward;
-        if input_cmd.back    then impulse -= camera.forward;
-        if input_cmd.left    then impulse -= normalize(cross(camera.forward, camera.up));
-        if input_cmd.right   then impulse += normalize(cross(camera.forward, camera.up));
-        if input_cmd.down    then impulse -= camera.up;
-        if input_cmd.up      then impulse += camera.up;
+        impulse_dir: Vector3;
+        if input_cmd.forward then impulse_dir += camera.forward;
+        if input_cmd.back    then impulse_dir -= camera.forward;
+        if input_cmd.left    then impulse_dir -= normalize(cross(camera.forward, camera.up));
+        if input_cmd.right   then impulse_dir += normalize(cross(camera.forward, camera.up));
+        if input_cmd.down    then impulse_dir -= camera.up;
+        if input_cmd.up      then impulse_dir += camera.up;
 
-        camera.velocity += normalize(impulse) * camera.impulse * delta_time;
-        camera.velocity *= pow(camera.drag, delta_time * 5);
+        camera.velocity_target = normalize(impulse_dir) * camera.speed;
+        camera.velocity = lerp(camera.velocity, camera.velocity_target, 1.0 - xx exp(-camera.speed * camera.drag * delta_time));
         camera.position += camera.velocity * delta_time;
 
         if input_cmd.rotate {
             set_mouse_pointer_position(window_size.width/2, window_size.height/2);
 
-            // Effectively a scalar normalize
-            ang_impulse_x := -mouse_delta_x * camera.angular_impulse * delta_time;
-            ang_impulse_y := -mouse_delta_y * camera.angular_impulse * delta_time;
-
-            camera.angular_velocity.x = xx ang_impulse_x;
-            camera.angular_velocity.y = xx ang_impulse_y;
-
-            // camera.angular_velocity *= pow(camera.angular_drag, delta_time * 5);
+            camera.angular_velocity.x = -mouse_delta_x * camera.angular_speed;
+            camera.angular_velocity.y = -mouse_delta_y * camera.angular_speed;
 
             yaw: Quaternion;
             set_from_axis_and_angle(*yaw, camera.up, camera.angular_velocity.x);
@@ -355,7 +356,7 @@ main :: () {
             // log("Frame %", frame_number);
             if !draw_frame(device) break;
             frame_number += 1;
-            #if STOP_WHINING {
+            if STOP_WHINING {
                 sleep_milliseconds(1);
             }
         } else {
