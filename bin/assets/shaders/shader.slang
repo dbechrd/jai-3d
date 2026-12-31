@@ -75,9 +75,9 @@ float4 fragMain(VertexOutput in) : SV_Target
     // float3 a3 = smoothstep(float3(0.0), d * 2, in.barycentric);
     // float edgeFactor = min(min(a3.x, a3.y), a3.z);
     // // colored wireframe, hollow
-    // return lerp(color, float4(0.0), edgeFactor);
+    // // return lerp(color, float4(0.0), edgeFactor);
     // // black lines on white triangles
-    // // return lerp(float4(0.0, 0.0, 0.0, 1.0), float4(1.0), edgeFactor);
+    // return lerp(float4(0.0, 0.0, 0.0, 1.0), float4(1.0), edgeFactor);
     // // no lines (gaps) on white triangles
     // // return lerp(float4(0.0), float4(1.0), edgeFactor);
 

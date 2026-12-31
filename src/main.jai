@@ -1,7 +1,7 @@
 // TODO:
-// FIX THE CAMERA!! it's not frame rate independent, ewwwwww
-// - if mouse_x_delta camera.ang_vel = ifx mouse_x_delta > 0 then camera.rotate_vel else -camera.rotate_vel;
-// - camera.forward = rotate(camera.ang_vel * delta_time)
+// - In target mode, rotate camera around the target with mouse
+// - Either lerp() the height changes, or find the real triangle height value somehow
+//   (get nearest verts, use position modulo to find lerp alpha, something like that)
 
 // Roey / vblanco (original "use modern Vulkan" discussion)
 // https://discord.com/channels/661732390355337246/661732390355337249/1576228462677463121
@@ -101,6 +101,10 @@ transfer_finished_semaphores: [FRAMES_IN_FLIGHT] VkSemaphore;
 image_available_semaphores: [] VkSemaphore;    // array of [swapchain_images.count] semaphores
 render_finished_semaphores: [] VkSemaphore;    // array of [swapchain_images.count] semaphores
 
+VEC_X :: Vector3.{ 1, 0, 0 };
+VEC_Y :: Vector3.{ 0, 1, 0 };
+VEC_Z :: Vector3.{ 0, 0, 1 };
+
 Vertex :: struct {
     position: Vector3;
     color: Vector4;
@@ -137,6 +141,10 @@ Heightmap :: struct {
     width: int;
     height: int;
     vertices: [..] Vertex;
+
+    y_scale := 0.5; //32.0 / 256.0; //64.0 / 256.0;
+    y_shift := -64.0; //16.0;
+    xz_scale := 1.0; //8.0;
 }
 heightmap: Heightmap;
 
@@ -157,7 +165,10 @@ Camera :: struct {
     forward  := Vector3.{ 0.0,-0.2,-1.0 };
     up       := Vector3.{ 0.0, 1.0, 0.0 };
 
-    speed := 30.0;  // m/s
+    target: *Vector3;  // this is stupid, but it's a hack for now. null = free fly
+
+    fov_deg := 70.0;
+    speed := 25.0;  // m/s
     velocity: Vector3;
     velocity_target: Vector3;
     drag := 0.9;
@@ -168,10 +179,16 @@ Camera :: struct {
 camera: Camera;
 
 Player :: struct {
+    #if DEBUG {
+        speed := 40.0;
+    } else {
+        speed := 20.0;
+    }
     position := Vector3.{};
     velocity: Vector3;
-    drag := 0.05;
+    drag := 5.0;
 }
+player: Player;
 
 Input_Cmd :: struct {
     forward, back, left, right, up, down: bool;
@@ -192,6 +209,8 @@ main :: () {
         Windows.SetProcessDPIAware();
         Windows.timeBeginPeriod(1);
     }
+
+    random_seed(42);
 
     executable_path := path_strip_filename(get_path_of_running_executable());
     set_working_directory(executable_path);
@@ -268,6 +287,7 @@ main :: () {
     context.lumberjack.log_source = "";
 
     last_frame_start := seconds_since_init() - 1.0/60.0;
+    camera.target = *player.position;
 
     quit := false;
     while !quit {
@@ -295,7 +315,8 @@ main :: () {
                     if !it.modifier_flags.packed {
                         if it.key_code == {
                             case .ESCAPE; quit = true;
-                            case #char "C"; if it.key_pressed then STOP_WHINING = !STOP_WHINING;
+                            case .SPACEBAR; if it.key_pressed then camera.target = ifx camera.target then null else *player.position;
+                            case #char "V"; if it.key_pressed then STOP_WHINING = !STOP_WHINING;
                             case #char "W"; input_cmd.forward = xx it.key_pressed;
                             case #char "S"; input_cmd.back    = xx it.key_pressed;
                             case #char "A"; input_cmd.left    = xx it.key_pressed;
@@ -315,32 +336,52 @@ main :: () {
             }
         }
 
-        impulse_dir: Vector3;
-        if input_cmd.forward then impulse_dir += camera.forward;
-        if input_cmd.back    then impulse_dir -= camera.forward;
-        if input_cmd.left    then impulse_dir -= normalize(cross(camera.forward, camera.up));
-        if input_cmd.right   then impulse_dir += normalize(cross(camera.forward, camera.up));
-        if input_cmd.down    then impulse_dir -= camera.up;
-        if input_cmd.up      then impulse_dir += camera.up;
+        camera_right := normalize(cross(camera.forward, camera.up));
+        if camera.target {
+            impulse_dir: Vector3;
+            if input_cmd.forward then impulse_dir += camera.forward;
+            if input_cmd.back    then impulse_dir -= camera.forward;
+            if input_cmd.left    then impulse_dir -= camera_right;
+            if input_cmd.right   then impulse_dir += camera_right;
+            impulse_dir.y = 0;
+            impulse_dir = normalize(impulse_dir);
 
-        camera.velocity_target = normalize(impulse_dir) * camera.speed;
-        camera.velocity = lerp(camera.velocity, camera.velocity_target, 1.0 - xx exp(-camera.speed * camera.drag * delta_time));
-        camera.position += camera.velocity * delta_time;
+            player.velocity += impulse_dir * player.speed * delta_time;
+            player.velocity *= exp(-player.drag * delta_time);
+            player.position += player.velocity * delta_time;
+            camera.position += player.velocity * delta_time;
 
-        if input_cmd.rotate {
-            set_mouse_pointer_position(window_size.width/2, window_size.height/2);
+            target_h := query_height(player.position);
+            camera.position.y += target_h - player.position.y;
+            player.position.y = target_h;
+        } else {
+            impulse_dir: Vector3;
+            if input_cmd.forward then impulse_dir += camera.forward;
+            if input_cmd.back    then impulse_dir -= camera.forward;
+            if input_cmd.left    then impulse_dir -= camera_right;
+            if input_cmd.right   then impulse_dir += camera_right;
+            if input_cmd.down    then impulse_dir -= camera.up;
+            if input_cmd.up      then impulse_dir += camera.up;
 
-            camera.angular_velocity.x = -mouse_delta_x * camera.angular_speed;
-            camera.angular_velocity.y = -mouse_delta_y * camera.angular_speed;
+            camera.velocity_target = normalize(impulse_dir) * camera.speed;
+            camera.velocity = lerp(camera.velocity, camera.velocity_target, 1.0 - xx exp(-camera.speed * camera.drag * delta_time));
+            camera.position += camera.velocity * delta_time;
 
-            yaw: Quaternion;
-            set_from_axis_and_angle(*yaw, camera.up, camera.angular_velocity.x);
-            rotate(*camera.forward, yaw);
+            if input_cmd.rotate {
+                set_mouse_pointer_position(window_size.width/2, window_size.height/2);
 
-            right := cross(camera.forward, camera.up);
-            pitch: Quaternion;
-            set_from_axis_and_angle(*pitch, right, camera.angular_velocity.y);
-            rotate(*camera.forward, pitch);
+                camera.angular_velocity.x = -mouse_delta_x * camera.angular_speed;
+                camera.angular_velocity.y = -mouse_delta_y * camera.angular_speed;
+
+                yaw: Quaternion;
+                set_from_axis_and_angle(*yaw, camera.up, camera.angular_velocity.x);
+                rotate(*camera.forward, yaw);
+
+                right := cross(camera.forward, camera.up);
+                pitch: Quaternion;
+                set_from_axis_and_angle(*pitch, right, camera.angular_velocity.y);
+                rotate(*camera.forward, pitch);
+            }
         }
 
         // push_quad(.DYNAMIC, {-1.0, 0.1, -1.0},
@@ -480,13 +521,38 @@ push_quad :: (usage: Buffer_Region_Usage,
     index_region.dirty = true;
 }
 
-push_quad :: (usage: Buffer_Region_Usage, top_left: Vector3, extents: Vector2, color: Vector4) {
+push_quad :: (usage: Buffer_Region_Usage, top_left: Vector3, extent1: Vector3, extent2: Vector3, color: Vector4) {
     push_quad(usage,
-        top_left + {         0, extents.y, 0 },
-        top_left + { extents.x, extents.y, 0 },
-        top_left + { extents.x,         0, 0 },
         top_left,
+        top_left + extent1,
+        top_left + extent1 + extent2,
+        top_left + extent2,
         color, color, color, color);
+}
+
+push_quad :: (usage: Buffer_Region_Usage, top_left: Vector3, size: Vector2, color: Vector4) {
+    push_quad(usage,
+        top_left,
+        top_left + {      0, size.y, 0 },
+        top_left + { size.x, size.y, 0 },
+        top_left + { size.x,      0, 0 },
+        color, color, color, color);
+}
+
+push_cube :: (usage: Buffer_Region_Usage, bottom_center: Vector3, extents: Vector3, color: Vector4) {
+    top_lefts: [6] Vector3;
+    top_lefts[0] = bottom_center + { extents.x/2, extents.y, extents.z/2};  // right
+    top_lefts[1] = bottom_center + { extents.x/2, extents.y,-extents.z/2};  // back
+    top_lefts[2] = bottom_center + {-extents.x/2, extents.y,-extents.z/2};  // left
+    top_lefts[3] = bottom_center + {-extents.x/2, extents.y, extents.z/2};  // front
+    top_lefts[4] = bottom_center + {-extents.x/2, extents.y,-extents.z/2};  // top
+    top_lefts[5] = bottom_center + {-extents.x/2,         0, extents.z/2};  // bottom
+    push_quad(usage, top_lefts[0], -VEC_Z * extents.z, -VEC_Y * extents.y, {1, 0, 0, 1});  // right  (red)
+    push_quad(usage, top_lefts[1], -VEC_X * extents.x, -VEC_Y * extents.y, {0, 1, 0, 1});  // back   (green)
+    push_quad(usage, top_lefts[2],  VEC_Z * extents.z, -VEC_Y * extents.y, {0, 0, 1, 1});  // left   (blue)
+    push_quad(usage, top_lefts[3],  VEC_X * extents.x, -VEC_Y * extents.y, {1, 1, 0, 1});  // front  (yellow)
+    push_quad(usage, top_lefts[4],  VEC_X * extents.x,  VEC_Z * extents.z, {1, 0, 1, 1});  // top    (magenta)
+    push_quad(usage, top_lefts[5],  VEC_X * extents.x, -VEC_Z * extents.z, {0, 1, 1, 1});  // bottom (cyan)
 }
 
 push_static_mesh_data :: () {
@@ -586,6 +652,13 @@ push_static_mesh_data :: () {
 }
 
 push_dynamic_mesh_data :: () {
+    // Show player cell on terrain
+    // cell := query_map_cell(player.position);
+    // idx := cell.y * heightmap.width + cell.x;
+    // pos := heightmap.vertices[xx idx].position;
+    // push_quad(.DYNAMIC, pos, {0.3, 0.3}, {1, 0, 0, 1});
+    push_cube(.DYNAMIC, player.position, {1, 2, 1}, {});
+
     // second floor, dynamic test
     // push_quad(.DYNAMIC, {-1.0, 0.1, -1.0},
     //                     { 1.0, 0.1, -1.0},
@@ -625,7 +698,9 @@ push_dynamic_mesh_data :: () {
 log_fps :: () {
     if frame_number % 100 == 0 {
         builder: String_Builder;
-        print_to_builder(*builder, "3d - dt: % ms, % fps", delta_time * 1000, smooth_fps);
+
+        cell := query_map_cell(player.position);
+        print_to_builder(*builder, "3d - dt: % ms, % fps, elev: % (x: %, y: %)", delta_time * 1000, smooth_fps, player.position.y, cell.x, cell.y);
         for vertex_data.vertex_regions {
             vtx := it.storage.count;
             idx := vertex_data.index_regions[it_index].storage.count;
@@ -1292,7 +1367,7 @@ create_graphics_pipeline :: () -> bool {
                 cullMode    = .BACK_BIT,   // cull backfaces
                 frontFace   = .CLOCKWISE,  // maybe i'll change this to CCW later.. hmm
                 lineWidth   = 1.0,         // > 1.0 requires wideLines GPU feature
-                // cullMode    = .NONE,       // for debugging
+                cullMode    = .NONE,       // for debugging
                 // polygonMode = .LINE,
             }].data,
         pMultisampleState = VkPipelineMultisampleStateCreateInfo.[
@@ -1749,6 +1824,22 @@ destroy_staged_buffer :: (device_buffer: *Device_Buffer, device_buffer_staging: 
     destroy_buffer(device_buffer_staging);
 }
 
+query_map_cell :: (pos: Vector3) -> Vector2 {
+    terrain_size := Vector2.{ heightmap.width * heightmap.xz_scale, heightmap.height * heightmap.xz_scale };
+    x_cell := floor((pos.z + terrain_size.x/2.0) / heightmap.xz_scale);
+    y_cell := floor((pos.x + terrain_size.y/2.0) / heightmap.xz_scale);
+
+    tx := clamp(x_cell, 0, heightmap.width  - 1.0);
+    ty := clamp(y_cell, 0, heightmap.height - 1.0);
+    return {tx, ty};
+}
+
+query_height :: (pos: Vector3) -> float {
+    cell := query_map_cell(pos);
+    v := heightmap.vertices[xx cell.y * heightmap.width + xx cell.x].position;
+    return v.y;
+}
+
 load_heightmap_from_image :: (filepath: string) -> bool {
     w, h, channels: s32;
     pixels := stbi_load(filepath.data, *w, *h, *channels, xx STBI.grey);
@@ -1763,9 +1854,6 @@ load_heightmap_from_image :: (filepath: string) -> bool {
     array_reserve(*heightmap.vertices, heightmap.width * heightmap.height);
 
     // apply a scale+shift to the height data
-    y_scale := 0.5; //32.0 / 256.0; //64.0 / 256.0;
-    y_shift := -64.0; //16.0;
-    xz_scale := 1.0; //8.0;
     for ty: 0..heightmap.height-1 {
         for tx: 0..heightmap.width-1 {
             // retrieve texel for (i,j) tex coord
@@ -1789,17 +1877,21 @@ load_heightmap_from_image :: (filepath: string) -> bool {
                 color = SNOW_WHITE_LINEAR;
             }
 
+            color.x = clamp(color.x + random_get_within_range(-0.03, 0.03), 0, 1);
+            color.y = clamp(color.y + random_get_within_range(-0.03, 0.03), 0, 1);
+            color.z = clamp(color.z + random_get_within_range(-0.03, 0.03), 0, 1);
+
             vertex := Vertex.{
                 // note: x is height and y is width to get the winding order correct
                 position = {
                     x = -heightmap.height/2.0 + ty,
-                    y = raw_y * y_scale + y_shift,
+                    y = raw_y * heightmap.y_scale + heightmap.y_shift,
                     z = -heightmap.width/2.0 + tx,
                 },
                 color = color,
                 // color = Vector4.{ tx/heightmap.width.(float), 0, xx ty/heightmap.width.(float), 1 },  // DEBUG: X/Z position
             };
-            vertex.position *= xz_scale;
+            vertex.position *= heightmap.xz_scale;
             array_add(*heightmap.vertices, vertex);
         }
     }
@@ -2156,7 +2248,7 @@ update_per_frame_data :: (flight_frame_index: int) {
 
     // x, y := get_mouse_pointer_position(window, false);
     per_frame_data.view = make_look_at_matrix(camera.position, camera.position + camera.forward, camera.up, false);
-    per_frame_data.proj = make_projection_matrix(to_radians(45), swapchain_extent.width / swapchain_extent.height.(float), 0.1, 1000, depth_range_01=true);
+    per_frame_data.proj = make_projection_matrix(to_radians(camera.fov_deg), swapchain_extent.width / swapchain_extent.height.(float), 0.1, 1000, depth_range_01=true);
     // per_frame_data.proj._22 *= -1;  // swap the y.. cus idk why. ugh.
     //per_frame_data.proj._33 *= -1;  // swap the z.. to be +Z forward
     //per_frame_data.proj._34 *= -1;  // swap the z.. to be +Z forward
@@ -2559,6 +2651,7 @@ set_mouse_pointer_position :: inline (x : int, y : int)
 #import "vulkan-bindings";
 #import "stb_image";
 #import "Srgb";
+#import "PCG";
 
 #if OS ==.WINDOWS {
     #import "Windows";
