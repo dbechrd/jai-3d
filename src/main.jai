@@ -162,13 +162,14 @@ Buffer_Region_Usage :: enum {
 }
 Buffer_Region :: struct (Element_Type: Type) {
     reset_every_frame: bool;
-    offset: int;
+    offset: int;                 // byte offset in the buffer where this region begins
     storage: [..] Element_Type;  // allocated = region size; count = in use
     dirty: bool;
 }
 Indexed_Buffer :: struct {
     vertex_regions: [Buffer_Region_Usage.Count] Buffer_Region(Vertex);
     index_regions:  [Buffer_Region_Usage.Count] Buffer_Region(u32);
+    topologies:     [Buffer_Region_Usage.Count] VkPrimitiveTopology;
 }
 // static vertices
 //   mesh 1
@@ -202,7 +203,7 @@ Camera :: struct {
     forward  := Vector3.{ 0.0,-0.2,-1.0 };
     up       := Vector3.{ 0.0, 1.0, 0.0 };
     speed    : float = 30.0; //10.0;
-    rotate_speed : float = 3.0;
+    rotate_speed : float = 4.0;
 }
 camera: Camera;
 
@@ -409,6 +410,10 @@ init :: (vertex_data: *Indexed_Buffer) {
     region_max_verts[Buffer_Region_Usage.DYNAMIC       ] = 1024;
     region_max_verts[Buffer_Region_Usage.TERRAIN_CHUNKS] = (HEIGHTMAP_CHUNK_MAX_WIDTH-1)*(HEIGHTMAP_CHUNK_MAX_WIDTH-1)*2*3;  // 2 triangles per cell, 3 vertices each
 
+    vertex_data.topologies[Buffer_Region_Usage.STATIC        ] = .TRIANGLE_LIST;
+    vertex_data.topologies[Buffer_Region_Usage.DYNAMIC       ] = .TRIANGLE_LIST;
+    vertex_data.topologies[Buffer_Region_Usage.TERRAIN_CHUNKS] = .TRIANGLE_STRIP;
+
     log("static max = %", region_max_verts[0]);
 
     offset := 0;
@@ -438,6 +443,22 @@ reset_dynamic_regions :: (buffer: Indexed_Buffer) {
         array_reset_keeping_memory(*it.storage);
     }
 }
+
+// push_vertex :: (usage: Buffer_Region_Usage,
+//         pos: Vector3,
+//         color: Vector4 = {},
+//         // uv: Vector2 = {}
+// ) {
+//     vertex_region := *vertex_data.vertex_regions[usage];
+//     array_add(*vertex_region.storage, {pos, color, {}});
+//     vertex_region.dirty = true;
+// }
+
+// push_index :: (usage: Buffer_Region_Usage, index: u32) {
+//     index_region := *vertex_data.index_regions[usage];
+//     array_add(*index_region.storage, index);
+//     index_region.dirty = true;
+// }
 
 push_triangle :: (usage: Buffer_Region_Usage,
         p0: Vector3, p1: Vector3, p2: Vector3,
@@ -549,38 +570,39 @@ push_static_mesh_data :: () {
                        #run srgb({0.9, 0.9, 0.9, 0.3}),
     );
 
-    tris := 0;
-    for y: 0..heightmap.height-2 {
-        for x: 0..heightmap.width-2 {
-            // v0       v1
-            //  --------
-            // |       /|
-            // |      / |
-            // |     /  |
-            // |    /   |
-            // |   /    |
-            // |  /     |
-            // | /      |
-            // |/       |
-            //  --------
-            // v2       v3
-            //
-            // triangle #1: v0, v1, v2
-            // triangle #2: v1, v3, v2
+    // build heightmap triangle strips
+    {
+        vertex_region := *vertex_data.vertex_regions[Buffer_Region_Usage.TERRAIN_CHUNKS];
+        index_region := *vertex_data.index_regions[Buffer_Region_Usage.TERRAIN_CHUNKS];
 
-            v0_idx := y*heightmap.width + x;
-            v0 := heightmap.vertices[v0_idx];
-            v1 := heightmap.vertices[v0_idx + 1];
-            v2 := heightmap.vertices[v0_idx + heightmap.width];
-            v3 := heightmap.vertices[v0_idx + heightmap.width + 1];
+        for heightmap.vertices {
+            array_add(*vertex_region.storage, it);
+        }
+        vertex_region.dirty = true;
 
-            push_triangle(.TERRAIN_CHUNKS, v0.position, v1.position, v2.position, v0.color, v1.color, v2.color);
-            push_triangle(.TERRAIN_CHUNKS, v1.position, v3.position, v2.position, v1.color, v3.color, v2.color);
-            tris += 2;
+        for i: 0..heightmap.height-2 {
+            for j: 0..heightmap.width-1 {
+                for k: 0..1 {
+                    index := j + heightmap.width * (i + k);
+                    array_add(*index_region.storage, xx index);
+                }
+            }
+            array_add(*index_region.storage, U32_MAX);
+        }
+        index_region.dirty = true;
+
+        #if 0 {
+            log("heightmap: %", heightmap);
+            log("heightmap vertices:");
+            for vertex_region.storage {
+                log("%, %", it.position.x, it.position.z);
+            }
+            log("heightmap indices:");
+            for index_region.storage {
+                log("%", it);
+            }
         }
     }
-
-    log("pushed % triangles", tris);
 }
 
 push_dynamic_mesh_data :: () {
@@ -1771,12 +1793,12 @@ load_heightmap_from_image :: (filepath: string) -> bool {
                 color = SNOW_WHITE_LINEAR;
             }
 
-            // vertex
             vertex := Vertex.{
+                // note: x is height and y is width to get the winding order correct
                 position = {
-                    x = -heightmap.width/2.0 + tx,
+                    x = -heightmap.height/2.0 + ty,
                     y = raw_y * y_scale + y_shift,
-                    z = -heightmap.height/2.0 + ty,
+                    z = -heightmap.width/2.0 + tx,
                 },
                 color = color,
                 // color = Vector4.{ tx/heightmap.width.(float), 0, xx ty/heightmap.width.(float), 1 },  // DEBUG: X/Z position
@@ -2283,13 +2305,15 @@ draw_frame :: (device: VkDevice) -> bool {
         vkCmdBindVertexBuffers(command_buffer, 0, 1, *vertex_buffer.buffer, VkDeviceSize.[xx 0].data);
         vkCmdBindIndexBuffer(command_buffer, index_buffer.buffer, 0, .UINT32);
 
-        // TODO: VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY / vkCmdSetPrimitiveTopology() per vertex_region (for triangle lists)
-        strip := false;
-        vkCmdSetPrimitiveTopology(command_buffer, ifx strip then .TRIANGLE_STRIP else .TRIANGLE_LIST);
-        vkCmdSetPrimitiveRestartEnable(command_buffer, ifx strip then VK_TRUE else VK_FALSE);
-
+        topology: VkPrimitiveTopology;
         for vertex_data.vertex_regions {
-            // if xx it_index == Buffer_Region_Usage.TERRAIN_CHUNKS continue;
+            want_topo := vertex_data.topologies[it_index];
+            if it_index == 0 || want_topo != topology {
+                topology = want_topo;
+                vkCmdSetPrimitiveTopology(command_buffer, topology);
+                vkCmdSetPrimitiveRestartEnable(command_buffer, ifx topology == .TRIANGLE_STRIP then VK_TRUE else VK_FALSE);
+            }
+
             vkCmdDrawIndexed(command_buffer,
                 indexCount    = xx vertex_data.index_regions[it_index].storage.count,
                 instanceCount = 1,
