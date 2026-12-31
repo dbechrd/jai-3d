@@ -1,4 +1,7 @@
-// todo: https://learnopengl.com/Guest-Articles/2021/Tessellation/Height-map
+// TODO:
+// FIX THE CAMERA!! it's not frame rate independent, ewwwwww
+// - if mouse_x_delta camera.ang_vel = ifx mouse_x_delta > 0 then camera.rotate_vel else -camera.rotate_vel;
+// - camera.forward = rotate(camera.ang_vel * delta_time)
 
 // Roey / vblanco (original "use modern Vulkan" discussion)
 // https://discord.com/channels/661732390355337246/661732390355337249/1576228462677463121
@@ -22,6 +25,11 @@
 //     Use UPDATE_AFTER_BIND | PARTIALLY_BOUND
 //     A single desriptor set with unbounded array of textures/samplers (uniform Sampler2D globalTextures[];)
 //     Pass uint textureIdx via push constants
+
+DEBUG                     :: true;
+STOP_WHINING              :: false;  // sleep(1) in main loop to prevent coil whine
+FRAMES_IN_FLIGHT          :: 2;
+HEIGHTMAP_CHUNK_MAX_WIDTH :: 512;
 
 #import "Basic";
 #import "Math";
@@ -75,9 +83,6 @@ LOW_ROCK_GRAY_LINEAR  :: #run srgb(LOW_ROCK_GRAY);
 HIGH_ROCK_GRAY_LINEAR :: #run srgb(HIGH_ROCK_GRAY);
 SNOW_WHITE_LINEAR     :: #run srgb(SNOW_WHITE);
 
-DEBUG                 :: true;
-FRAMES_IN_FLIGHT      :: 2;
-HEIGHTMAP_CHUNK_MAX_WIDTH :: 512;
 //COMMAND_POOL_COUNT    :: FRAMES_IN_FLIGHT * WORKER_THREADS * ACTIVE_QUEUE_FAMILIES;
 
 debug_callback_handle: VkDebugReportCallbackEXT;
@@ -152,6 +157,7 @@ Vertex :: struct {
     position: Vector3;
     color: Vector4;
     uv: Vector2;
+    barycentric: Vector3;
 };
 
 Buffer_Region_Usage :: enum {
@@ -203,7 +209,7 @@ Camera :: struct {
     forward  := Vector3.{ 0.0,-0.2,-1.0 };
     up       := Vector3.{ 0.0, 1.0, 0.0 };
     speed    : float = 30.0; //10.0;
-    rotate_speed : float = 4.0;
+    rotate_speed : float = 3.0;
 }
 camera: Camera;
 
@@ -380,8 +386,11 @@ main :: () {
             // log("Frame %", frame_number);
             if !draw_frame(device) break;
             frame_number += 1;
+            #if STOP_WHINING {
+                sleep_milliseconds(1);
+            }
         } else {
-            sleep_milliseconds(1);
+            sleep_milliseconds(1);  // to save some CPU cycles vs. spin wait
         }
 
         reset_dynamic_regions(vertex_data);
@@ -446,11 +455,12 @@ reset_dynamic_regions :: (buffer: Indexed_Buffer) {
 
 // push_vertex :: (usage: Buffer_Region_Usage,
 //         pos: Vector3,
+//         barycentric: Vector3,
 //         color: Vector4 = {},
 //         // uv: Vector2 = {}
 // ) {
 //     vertex_region := *vertex_data.vertex_regions[usage];
-//     array_add(*vertex_region.storage, {pos, color, {}});
+//     array_add(*vertex_region.storage, {pos, color, {}, barycentric});
 //     vertex_region.dirty = true;
 // }
 
@@ -469,7 +479,7 @@ push_triangle :: (usage: Buffer_Region_Usage,
     index_region  := *vertex_data.index_regions[usage];
 
     base_vertex := vertex_region.storage.count;
-    array_add(*vertex_region.storage, {p0, c0, {}}, {p1, c1, {}}, {p2, c2, {}});
+    array_add(*vertex_region.storage, {p0, c0, {}, {1,0,0}}, {p1, c1, {}, {0,1,0}}, {p2, c2, {}, {0,0,1}});
     vertex_region.dirty = true;
 
     indices := u32.[0, 1, 2];
@@ -489,7 +499,7 @@ push_quad :: (usage: Buffer_Region_Usage,
     index_region  := *vertex_data.index_regions[usage];
 
     base_vertex := vertex_region.storage.count;
-    array_add(*vertex_region.storage, {p0, c0, uv0}, {p1, c1, uv1}, {p2, c2, uv2}, {p3, c3, uv3});
+    array_add(*vertex_region.storage, {p0, c0, uv0, {}}, {p1, c1, uv1, {}}, {p2, c2, uv2, {}}, {p3, c3, uv3, {}});
     vertex_region.dirty = true;
 
     indices := u32.[0, 1, 2, 2, 3, 0];
@@ -924,15 +934,11 @@ create_device :: () -> bool {
 
     vkGetPhysicalDeviceProperties(physical_device, *physical_device_properties);
 
-    physical_device_features: VkPhysicalDeviceFeatures2;
-    vkGetPhysicalDeviceFeatures2(physical_device, *physical_device_features);
-
-    features_to_use := VkPhysicalDeviceFeatures2.{
-        features = VkPhysicalDeviceFeatures.{
-            samplerAnisotropy = physical_device_features.features.samplerAnisotropy,
-            fillModeNonSolid = physical_device_features.features.fillModeNonSolid,
-        },
+    physical_device_features_1_1: VkPhysicalDeviceVulkan11Features;
+    physical_device_features := VkPhysicalDeviceFeatures2.{
+        pNext = *physical_device_features_1_1,
     };
+    vkGetPhysicalDeviceFeatures2(physical_device, *physical_device_features);
 
     log("Physical device features:\n%", physical_device_features.features);
 
@@ -953,8 +959,23 @@ create_device :: () -> bool {
         enabledExtensionCount   = enabled_extensions.count,
         ppEnabledExtensionNames = enabled_extensions.data,
         pEnabledFeatures        = null,  // this field is deprecated in vulkan 1.1, superseded by vkGetPhysicalDeviceFeatures2(), passed via DeviceCreateInfo.pNext
-        pNext                   = *features_to_use,
     };
+
+    features_to_use := VkPhysicalDeviceFeatures2.{
+        features = VkPhysicalDeviceFeatures.{
+            samplerAnisotropy = physical_device_features.features.samplerAnisotropy,
+            fillModeNonSolid = physical_device_features.features.fillModeNonSolid,
+        },
+    };
+    device_create_info.pNext = *features_to_use;
+
+    log("shaderDrawParameters support is: %", physical_device_features_1_1.shaderDrawParameters);
+    if physical_device_features_1_1.shaderDrawParameters {
+        shader_draw_params := VkPhysicalDeviceShaderDrawParametersFeatures.{
+            shaderDrawParameters = VK_TRUE,
+        };
+        features_to_use.pNext = *shader_draw_params;
+    }
 
     VK_CHECK(vkCreateDevice(physical_device, *device_create_info, null, *device));
     vkGetDeviceQueue(device, transfer_queue_family_index, queueIndex=0, *transfer_queue);
@@ -1256,7 +1277,7 @@ create_graphics_pipeline :: () -> bool {
                         inputRate = .VERTEX,  // or INSTANCE, if buffer contains 1 element per instance (e.g. xform matrices)
                     }].data,
                 //------------------------------------------------------------
-                vertexAttributeDescriptionCount = 3,  // v MUST MATCH ARRAY v
+                vertexAttributeDescriptionCount = 4,  // v MUST MATCH ARRAY v
                 //------------------------------------------------------------
                 pVertexAttributeDescriptions = VkVertexInputAttributeDescription.[
                     {
@@ -1274,6 +1295,11 @@ create_graphics_pipeline :: () -> bool {
                         binding = 0,
                         format = .R32G32_SFLOAT,
                         offset = #run offset_of(Vertex, "uv"),
+                    },{
+                        location = 3,
+                        binding = 0,
+                        format = .R32G32B32_SFLOAT,
+                        offset = #run offset_of(Vertex, "barycentric"),
                     }].data,
             }].data,
         pInputAssemblyState = VkPipelineInputAssemblyStateCreateInfo.[
