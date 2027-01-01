@@ -27,6 +27,7 @@
 //     Pass uint textureIdx via push constants
 
 DEBUG                     :: true;
+DEBUG_MOVEMENT            :: true;
 STOP_WHINING              := true;  // sleep(1) in main loop to prevent coil whine
 FRAMES_IN_FLIGHT          :: 2;
 HEIGHTMAP_CHUNK_MAX_WIDTH :: 512;
@@ -180,7 +181,7 @@ camera: Camera;
 
 Player :: struct {
     #if DEBUG {
-        speed := 40.0;
+        speed := 150.0; //40.0;
     } else {
         speed := 20.0;
     }
@@ -348,12 +349,14 @@ main :: () {
 
             player.velocity += impulse_dir * player.speed * delta_time;
             player.velocity *= exp(-player.drag * delta_time);
-            player.position += player.velocity * delta_time;
-            camera.position += player.velocity * delta_time;
 
-            target_h := query_height(player.position);
-            camera.position.y += target_h - player.position.y;
-            player.position.y = target_h;
+            target_pos := player.position + player.velocity * delta_time;
+            terrain_size_half := Vector2.{ heightmap.width * heightmap.xz_scale, heightmap.height * heightmap.xz_scale }/2;
+            target_pos.x = clamp(target_pos.x, -terrain_size_half.y, terrain_size_half.y);
+            target_pos.z = clamp(target_pos.z, -terrain_size_half.x, terrain_size_half.x);
+            target_pos.y = query_height(player.position);
+            camera.position += target_pos - player.position;
+            player.position = target_pos;
         } else {
             impulse_dir: Vector3;
             if input_cmd.forward then impulse_dir += camera.forward;
@@ -652,12 +655,33 @@ push_static_mesh_data :: () {
 }
 
 push_dynamic_mesh_data :: () {
-    // Show player cell on terrain
-    // cell := query_map_cell(player.position);
-    // idx := cell.y * heightmap.width + cell.x;
-    // pos := heightmap.vertices[xx idx].position;
-    // push_quad(.DYNAMIC, pos, {0.3, 0.3}, {1, 0, 0, 1});
-    push_cube(.DYNAMIC, player.position, {1, 2, 1}, {});
+    #if DEBUG_MOVEMENT {
+        // Show player cell on terrain
+        cell, remainder := query_map_cell(player.position);
+        idx0, idx1, idx2: int;
+        if remainder.x + remainder.y < 1.0 {
+            // top left triangle of grid cell
+            idx0 = xx (cell.y * heightmap.width + cell.x);
+            idx1 = xx (cell.y * heightmap.width + cell.x+1);
+            idx2 = xx ((cell.y+1) * heightmap.width + cell.x);
+        } else {
+            // bottom right triangle of grid cell
+            idx0 = xx (cell.y * heightmap.width + cell.x+1);
+            idx1 = xx ((cell.y+1) * heightmap.width + cell.x);
+            idx2 = xx ((cell.y+1) * heightmap.width + cell.x+1);
+
+        }
+        pos0 := heightmap.vertices[xx idx0].position;
+        pos1 := heightmap.vertices[xx idx1].position;
+        pos2 := heightmap.vertices[xx idx2].position;
+        push_quad(.DYNAMIC, pos0, {0.3, 0.3}, {1, 0, 0, 1});
+        push_quad(.DYNAMIC, pos1, {0.3, 0.3}, {0, 1, 0, 1});
+        push_quad(.DYNAMIC, pos2, {0.3, 0.3}, {1, 1, 0, 1});
+        push_triangle(.DYNAMIC, pos0, pos1, pos2, {0, 1, 1, 1});
+    }
+
+    // Player
+    push_cube(.DYNAMIC, player.position, {0.1, 2, 0.1}, {});
 
     // second floor, dynamic test
     // push_quad(.DYNAMIC, {-1.0, 0.1, -1.0},
@@ -699,8 +723,8 @@ log_fps :: () {
     if frame_number % 100 == 0 {
         builder: String_Builder;
 
-        cell := query_map_cell(player.position);
-        print_to_builder(*builder, "3d - dt: % ms, % fps, elev: % (x: %, y: %)", delta_time * 1000, smooth_fps, player.position.y, cell.x, cell.y);
+        cell, remainder := query_map_cell(player.position);
+        print_to_builder(*builder, "3d - dt: % ms, % fps, elev: % (x: %+%, y: %+%)", delta_time * 1000, smooth_fps, player.position.y, cell.x, remainder.x, cell.y, remainder.y);
         for vertex_data.vertex_regions {
             vtx := it.storage.count;
             idx := vertex_data.index_regions[it_index].storage.count;
@@ -1824,20 +1848,49 @@ destroy_staged_buffer :: (device_buffer: *Device_Buffer, device_buffer_staging: 
     destroy_buffer(device_buffer_staging);
 }
 
-query_map_cell :: (pos: Vector3) -> Vector2 {
+query_map_cell :: (pos: Vector3) -> cell: Vector2, remainder: Vector2 {
     terrain_size := Vector2.{ heightmap.width * heightmap.xz_scale, heightmap.height * heightmap.xz_scale };
-    x_cell := floor((pos.z + terrain_size.x/2.0) / heightmap.xz_scale);
-    y_cell := floor((pos.x + terrain_size.y/2.0) / heightmap.xz_scale);
 
-    tx := clamp(x_cell, 0, heightmap.width  - 1.0);
-    ty := clamp(y_cell, 0, heightmap.height - 1.0);
-    return {tx, ty};
+    grid_pos: Vector2;
+    grid_pos.x = (pos.z + terrain_size.x/2.0) / heightmap.xz_scale;
+    grid_pos.y = (pos.x + terrain_size.y/2.0) / heightmap.xz_scale;
+
+    cell: Vector2;
+    cell.x = clamp(floor(grid_pos.x), 0, heightmap.width  - 2.0); // -2 because we need +1 cells for interpolation
+    cell.y = clamp(floor(grid_pos.y), 0, heightmap.height - 2.0); // -2 because we need +1 cells for interpolation
+
+    remainder: Vector2;
+    remainder.x = grid_pos.x - cell.x;
+    remainder.y = grid_pos.y - cell.y;
+
+    return cell, remainder;
 }
 
 query_height :: (pos: Vector3) -> float {
-    cell := query_map_cell(pos);
-    v := heightmap.vertices[xx cell.y * heightmap.width + xx cell.x].position;
-    return v.y;
+    idx: [3] int;
+    cell, remainder := query_map_cell(player.position);
+    if remainder.x + remainder.y < 1.0 {
+        // top left triangle of grid cell
+        idx[0] = xx (cell.y * heightmap.width + cell.x);
+        idx[1] = xx (cell.y * heightmap.width + cell.x+1);
+        idx[2] = xx ((cell.y+1) * heightmap.width + cell.x);
+    } else {
+        // bottom right triangle of grid cell
+        idx[0] = xx (cell.y * heightmap.width + cell.x+1);
+        idx[1] = xx ((cell.y+1) * heightmap.width + cell.x);
+        idx[2] = xx ((cell.y+1) * heightmap.width + cell.x+1);
+    }
+
+    p0 := heightmap.vertices[idx[0]].position;
+    p1 := heightmap.vertices[idx[1]].position;
+    p2 := heightmap.vertices[idx[2]].position;
+
+    denom    := ((p1.x - p2.x)*(p0.z - p2.z)) + ((p2.z - p1.z)*(p0.x - p2.x));
+    weight_0 := (((p1.x - p2.x)*(pos.z - p2.z)) + ((p2.z - p1.z)*(pos.x - p2.x))) / denom;
+    weight_1 := (((p2.x - p0.x)*(pos.z - p2.z)) + ((p0.z - p2.z)*(pos.x - p2.x))) / denom;
+    weight_2 := 1 - weight_0 - weight_1;
+    height := weight_0 * p0.y + weight_1 * p1.y + weight_2 * p2.y;
+    return height;
 }
 
 load_heightmap_from_image :: (filepath: string) -> bool {
